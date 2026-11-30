@@ -19,6 +19,13 @@ def dataArgs (datum redeemer context : Data) : List Term :=
 
 def contextArgs (context : Data) : List Term := [.Const (.Data context)]
 
+/-- A conversion that produces an invalid target context cannot make NEW accept. -/
+def checkedAcceptance (args : Option (List Term)) (program : Program)
+    (cpu memory : Nat) (v3 bounded budgeted : Bool) (steps : Nat) : Option Bool :=
+  match args with
+  | some input => Acceptance.accepts v3 (Function.executeValidator program input cpu memory v3 bounded budgeted steps)
+  | none => some false
+
 def rejected (args : List Term) (old : Program) (cpu memory : Nat) (v3 : Bool)
     (bounded := false) (budgeted := true) (steps := 100000) : Prop :=
   Acceptance.accepts v3 (Function.executeValidator old args cpu memory v3 bounded budgeted steps) = some false

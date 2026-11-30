@@ -95,7 +95,8 @@ Plutus Data argument), and `data3` (three unrestricted Plutus Data arguments).
 | `--max-signers N` | `2` | Include 0..N signer keys. |
 | `--max-earlier-spending-redeemers N` | `0` | Include 0..N spending redeemers before the current entry in the transaction redeemer map. |
 | `--datum DATA` | Symbolic | Fix the spending datum. |
-| `--redeemer DATA` | Symbolic | Fix the redeemer. |
+| `--redeemer DATA` | Symbolic | Fix the redeemer in the shared input. |
+| `--map-context-new MODULE DEFINITION` | Identity | Apply a Lean context conversion before encoding NEW’s arguments. |
 
 These options are validator-only. Count limits change the domain being checked;
 they are not just performance settings. Larger maxima can substantially increase
@@ -228,6 +229,80 @@ Fixing a value restricts the claim to that value. Other context fields remain
 symbolic. Reports include `fixed_datum` and/or `fixed_redeemer`; native replay and
 exported Lean queries use the same restrictions.
 
+### Comparing changed input formats
+
+Use `--map-context-new MODULE DEFINITION` when a validator changes how it
+encodes its inputs. OLD receives the original shared input. The converter
+takes and returns a `CardanoLedgerApi.V3.Contexts.ScriptContext`. The checker
+validates the transformed context and encodes NEW’s arguments using the
+selected Plutus version and script purpose.
+The transaction limits and any fixed datum or redeemer apply to the shared
+input. Both directions of `--equivalence` use the same pairing.
+
+Put these examples in `Migration.lean`. The first wraps the spending
+redeemer in constructor 0. The second migrates a datum stored as whole US
+dollars to integer cents, so `I 7` becomes `I 700`.
+
+```lean
+import Equivalence.Context
+
+namespace Migration
+
+def wrapRedeemer : Equivalence.Context.Converter :=
+  Equivalence.Context.mapRedeemer fun redeemer => .Constr 0 [redeemer]
+
+def dollarsToCents : Equivalence.Context.Converter :=
+  Equivalence.Context.mapDatum fun
+    | .I dollars => .I (dollars * 100)
+    | datum => datum
+
+end Migration
+```
+
+`mapRedeemer` updates both the current redeemer and its entry in the
+transaction’s redeemer map. `mapDatum` updates the current spending datum
+and stores it inline on the spent input, including when the original input
+used a datum hash. For other transformations, use the context’s
+`scriptContextTxInfo` and `scriptContextScriptInfo` fields.
+
+Build the module with the same Lean toolchain and project dependencies used
+to build `uplc_equiv`. From the repository root, compile it into Lake’s
+build directory and run the checker.
+
+```sh
+lake build UplcEquivalence uplc_equiv
+lake env lean -o .lake/build/lib/lean/Migration.olean Migration.lean
+lake exe uplc_equiv old.uplc new.uplc --bounded \
+  --map-context-new Migration Migration.wrapRedeemer
+```
+
+When running the binary directly, set `LEAN_PATH` to the directory containing
+`Migration.olean` if the module is outside the build-time search paths.
+
+```sh
+LEAN_PATH=/path/to/modules /path/to/uplc_equiv old.uplc new.uplc --bounded \
+  --map-context-new Migration Migration.wrapRedeemer
+```
+
+Lean resolves dotted module names relative to each search directory. For
+example, `Migration.Normalize` resolves to `Migration/Normalize.olean`.
+The binary searches its build-time library directories first, then
+`LEAN_PATH`, then its build-time Lean standard library directory. If those
+build-time directories are unavailable, include the directories containing
+the compatible compiled project dependencies and Lean standard library in
+`LEAN_PATH` as well.
+
+For standalone runs with converter sources in separate directories, add those
+directories to `LEAN_SRC_PATH` so `--emit-lean` can protect the source files.
+
+Use a public, total Lean definition with transparent helpers. The checker uses
+the same definition for symbolic queries and reduces it in Lean’s kernel to
+obtain the concrete arguments for native replay.
+A converted context that fails NEW’s ledger model counts as NEW rejecting
+that input and skips validator execution. The JSON replay reports this as
+`invalid_context`. JSON reports also name the converter and show the arguments
+used for replay. An exported Lean query imports the same converter module.
+
 ## Search and resource limits
 
 | Option | Default | Meaning |
@@ -299,6 +374,11 @@ validation remains separate. CLI verification uses Blaster's SMT result without
 reconstructed Lean proof terms.
 
 ### Export assurance evidence
+
+Assurance exports are incompatible with `--map-context-new`. Supporting
+converters would require binding the compiled converter and its dependencies
+along with the script inputs. Use `--emit-lean` to export queries for a
+comparison with a converter.
 
 When NEW is a blueprint, `--emit-assurance DIR` saves a completed comparison:
 

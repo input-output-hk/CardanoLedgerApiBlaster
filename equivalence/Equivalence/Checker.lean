@@ -28,10 +28,16 @@ elab "module_search_path%" : term => do
 
 def moduleSearchPath : List String := module_search_path%
 
+structure ContextConversion where
+  module : Name
+  declaration : Name
+  deriving ToJson, FromJson
+
 /-- Semantic options for checking decoded programs, independent of any CLI. -/
 structure Config extends ValidContext.Limits where
   mode : String := "validator"
   purpose : String := "spend"
+  newContext : Option ContextConversion := none
   bounded : Bool := false
   steps : Nat := 100000
   language : String := "PlutusV3"
@@ -84,7 +90,8 @@ def Config.stepLimitFields (c : Config) : List (String × Json) := [
   ("steps", toJson c.steps), ("bounded", toJson c.bounded),
   ("step_limit_kind", toJson (if c.bounded then "execution_bound" else "analysis_guard"))] ++
   (c.datum.map (fun datum => [("fixed_datum", PlutusCore.Data.toDetailedJson datum)])).getD [] ++
-  (c.redeemer.map (fun redeemer => [("fixed_redeemer", PlutusCore.Data.toDetailedJson redeemer)])).getD []
+  (c.redeemer.map (fun redeemer => [("fixed_redeemer", PlutusCore.Data.toDetailedJson redeemer)])).getD [] ++
+  (c.newContext.toList.map fun conversion => ("new_context_conversion", toJson conversion))
 
 /-- Check semantic option combinations for library callers as well as the CLI. -/
 def Config.validate (c : Config) : Except String Unit := do
@@ -103,6 +110,7 @@ def Config.validate (c : Config) : Except String Unit := do
   if c.mode == "validator" && !c.bounded && c.budget.isNone then
     throw "validator checking requires --budget CPU MEMORY or --bounded --steps N"
   if c.mode == "function" then
+    if c.newContext.isSome then throw "--map-context-new is a validator option"
     unless c.spending do throw s!"--purpose {c.purpose} requires validator mode"
     if c.mixedLanguages then throw "function comparison requires matching languages"
     if c.maxEarlierSpendingRedeemers != 0 then throw "earlier spending redeemer limit is a validator option"
@@ -245,7 +253,7 @@ def queryEvidence (c : Config) (query : Query) (results : Array Blaster.Smt.Resu
     guard (results[(queryNames c).idxOf preserved]? matches some .Valid)
     return preserved
 
-def inputDomain (c : Config) : String :=
+private def baseInputDomain (c : Config) : String :=
   if c.minting then
     s!"Structured minting transactions for OLD {c.languageFor 0} and NEW {c.languageFor 1}, with up to {c.maxInputs} inputs, {c.maxOutputs} outputs and {c.maxSigners} signers. The policy currency symbol, one token name and its nonzero mint or burn quantity are symbolic. The redeemer map contains the current minting entry. Inputs and outputs follow the spending profile's value and address shapes. Reference inputs, certificates, withdrawals and governance fields are empty or absent. Transactions satisfy the selected ledger models." ++
     (c.redeemer.map (fun redeemer => s!" Restricted to redeemer {redeemer}.")).getD ""
@@ -270,6 +278,10 @@ def inputDomain (c : Config) : String :=
   else if c.inputs == "data" then "all Plutus Data values as a single function argument"
   else "all triples of Plutus Data as function arguments"
 
+def inputDomain (c : Config) : String :=
+  baseInputDomain c ++ (c.newContext.map fun conversion =>
+    s!" NEW receives the context converted by {conversion.declaration}. Contexts invalid for NEW count as rejection.").getD ""
+
 def status : Blaster.Smt.Result → String
   | .Valid => "valid"
   | .Falsified _ => "falsified"
@@ -284,6 +296,36 @@ def nativeDomainWitness (c : Config) : Option PlutusCore.Data.Data :=
     if validLedgerContext c raw then some raw else none
   else none
 
+private def projectedArguments (c : Config) (side : Nat) (args : Expr) : Expr :=
+  let projection := if c.minting then ``Context.mintingArguments
+    else if c.withdrawal then ``Context.withdrawalArguments else ``Context.spendingArguments
+  mkApp2 (mkConst projection) (toExpr (c.isV3 side)) args
+
+private def validityExpr (c : Config) (args : Expr) : Expr :=
+  if !c.spending then
+    let predicate := if c.minting then ``Context.validMintingArguments else ``Context.validWithdrawalArguments
+    mkApp3 (mkConst predicate) (toExpr c.usesV2) (toExpr (c.isV3 0 || c.isV3 1)) args
+  else mkApp (mkConst c.spendingValidityDeclaration) args
+
+private def convertedQuery (c : Config) (conversion : ContextConversion) (query : Query)
+    (programs : Array Expr) (args : Expr) (cpu memory : Nat) : MetaM Expr := do
+  let observation := fun side => do
+    let input ← if side == 0 then Meta.mkAppM ``Option.some #[projectedArguments c side args]
+      else pure (mkApp4 (mkConst ``Context.convertedArguments) (toExpr c.purpose)
+        (toExpr (c.isV3 side)) (mkConst conversion.declaration) args)
+    return mkAppN (mkConst ``Queries.checkedAcceptance) #[input,
+      programs[side]!, mkRawNatLit cpu, mkRawNatLit memory, toExpr (c.isV3 side),
+      toExpr c.bounded, toExpr c.budget.isSome, mkRawNatLit c.steps]
+  let first ← observation query.sides[0]!
+  let rejected := toExpr (some false : Option Bool)
+  let accepted := toExpr (some true : Option Bool)
+  if query.sides.size == 1 then return ← Meta.mkEq first rejected
+  let second ← observation query.sides[1]!
+  if query.name.endsWith "no_acceptance_regression" then
+    return mkApp (mkConst ``Not)
+      (mkApp2 (mkConst ``And) (← Meta.mkEq first accepted) (← Meta.mkEq second rejected))
+  return mkApp2 (mkConst ``Or) (← Meta.mkEq first rejected) (← Meta.mkEq second accepted)
+
 /-- Construct the per-argument property independently of context enumeration. -/
 def queryPredicate (c : Config) (query : Query) (programs : Array Expr) : MetaM Expr := do
   let (cpu, memory) := c.budget.getD (0, 0)
@@ -294,12 +336,11 @@ def queryPredicate (c : Config) (query : Query) (programs : Array Expr) : MetaM 
       limits ++ #[toExpr c.budget.isSome, mkRawNatLit c.steps])
   Meta.withLocalDeclD `args (mkApp (mkConst ``List [.zero])
       (mkConst ``PlutusCore.UPLC.Term.Term)) fun args => do
-    let body := mkAppN (mkConst query.declaration) (#[args] ++ query.sides.map (programs[·]!) ++
-      limits ++ #[toExpr c.bounded, toExpr c.budget.isSome, mkRawNatLit c.steps])
-    let valid := if !c.spending then
-        let predicate := if c.minting then ``Context.validMintingArguments else ``Context.validWithdrawalArguments
-        mkApp3 (mkConst predicate) (toExpr (!c.isV3 0 || !c.isV3 1)) (toExpr (c.isV3 0 || c.isV3 1)) args
-      else mkApp (mkConst c.spendingValidityDeclaration) args
+    let body ← if let some conversion := c.newContext then
+        convertedQuery c conversion query programs args cpu memory
+      else pure (mkAppN (mkConst query.declaration) (#[args] ++ query.sides.map (programs[·]!) ++
+        limits ++ #[toExpr c.bounded, toExpr c.budget.isSome, mkRawNatLit c.steps]))
+    let valid := validityExpr c args
     let premise ← Meta.mkEq valid (toExpr true)
     -- Establish ledger validity before specializing either script. In particular,
     -- invalid zero-input frames must not expand the symbolic CEK execution.
@@ -351,62 +392,74 @@ private def scriptArguments (c : Config) (side : Nat) (args : List PlutusCore.UP
   else if c.mode == "validator" && c.usesV2 then Context.spendingArguments (c.isV3 side) args
   else args
 
-private def validatorArgumentFields (c : Config) (args : List PlutusCore.UPLC.Term.Term) :
-    List (String × Json) :=
-  if c.versionedArguments then
-    let encoded := fun side =>
-      (scriptArguments c side args).filterMap fun
-        | .Const (.Data value) => some (PlutusCore.Data.toDetailedJson value)
-        | _ => none
-    [("arguments", Json.mkObj [("old", toJson (encoded 0)), ("new", toJson (encoded 1))])]
-  else []
+private def validatorArgumentFields (c : Config)
+    (oldArgs newArgs : List PlutusCore.UPLC.Term.Term) (newValid : Bool) : List (String × Json) :=
+  let fields := if c.newContext.isSome then [("new_context_valid", toJson newValid)] else []
+  if c.versionedArguments || c.newContext.isSome then
+    let encoded := fun args => args.filterMap fun
+      | .Const (.Data value) => some (PlutusCore.Data.toDetailedJson value)
+      | _ => none
+    fields ++ [("arguments", Json.mkObj [("old", toJson (encoded oldArgs)), ("new", toJson (encoded newArgs))])]
+  else fields
 
-def replayWitness (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
-    (model : List String) (reverse := false) (acceptanceOnly := false) : Json := Id.run do
+abbrev ReplayConverter :=
+  List PlutusCore.UPLC.Term.Term → Except String (Option (List PlutusCore.UPLC.Term.Term))
+
+private def replayWitnessChecked (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
+    (model : List String) (reverse acceptanceOnly : Bool)
+    (convert : Option ReplayConverter) : Except String Json := do
+  let newArguments ← if c.newContext.isSome then do
+      let some convert := convert | throw "The context converter is unavailable."
+      pure convert
+    else pure (fun args => pure (some (scriptArguments c 1 args)))
   let (cpu, memory) := c.budget.getD (0, 0)
   let replay := fun args input => do
-    let execute := fun side program =>
-      let scriptArgs := scriptArguments c side args
+    let newArgs ← newArguments args
+    let oldArgs := scriptArguments c 0 args
+    let execute := fun side program scriptArgs =>
       Function.execute program scriptArgs cpu memory (c.isV3 side) c.budget.isSome c.steps
-    let old := execute 0 oldProgram
-    let new := execute 1 newProgram
-    let oldObserved := Function.observeValidator c.bounded old
-    let newObserved := Function.observeValidator c.bounded new
+    let old := execute 0 oldProgram oldArgs
+    let new := newArgs.map (execute 1 newProgram)
     let reproduces := if c.mode == "function" then
-        if c.bounded then
-          if c.equivalence then !Function.boundedSame old new else !Function.boundedPreserved old new
-        else Function.same old new == some false
+        new.any fun result =>
+          if c.bounded then
+            if c.equivalence then !Function.boundedSame old result else !Function.boundedPreserved old result
+          else Function.same old result == some false
       else
-        let oldAccepts := Acceptance.accepts (c.isV3 0) oldObserved
-        let newAccepts := Acceptance.accepts (c.isV3 1) newObserved
+        let accepts := fun side result => Acceptance.accepts (c.isV3 side) (Function.observeValidator c.bounded result)
+        let oldAccepts := accepts 0 old
+        let newAccepts := (new.map (accepts 1)).getD (some false)
         if acceptanceOnly then oldAccepts == some true
         else if reverse then newAccepts == some true && oldAccepts == some false
         else oldAccepts == some true && newAccepts == some false
     if reproduces then
       let outcome := fun side => if c.mode == "function" then functionOutcomeJson c.budget.isSome
         else fun result => budgetOutcomeJson (c.isV3 side) result c.bounded c.budget.isSome
+      let newOutcome := (new.map (outcome 1)).getD
+        (Json.mkObj [("kind", toJson "invalid_context"), ("accepts", toJson false)])
       let validity := if c.mode == "function" then [] else match args with
         | [.Const (.Data context)] => [("ledger_validity", auditLedgerContext c context)]
         | _ => []
-      some (Json.mkObj ([("input", input), ("old", outcome 0 old),
-        ("new", outcome 1 new),
+      return some (Json.mkObj ([("input", input), ("old", outcome 0 old),
+        ("new", newOutcome),
         ("direction", toJson (if c.mode == "function" then "function_outcomes" else if acceptanceOnly then "old_acceptance" else if reverse then "new_to_old" else "old_to_new")),
-        ("replayed", toJson true)] ++ validity ++ validatorArgumentFields c args))
-    else none
+        ("replayed", toJson true)] ++ validity ++
+        validatorArgumentFields c oldArgs (newArgs.getD []) newArgs.isSome))
+    else return none
   let replayContext := fun args => do
-    let [.Const (.Data context)] := args | none
-    if checksLedger c && !validLedgerContext c context then none
+    let [.Const (.Data context)] := args | return none
+    if checksLedger c && !validLedgerContext c context then return none
     else replay args (PlutusCore.Data.toDetailedJson context)
   -- Optimization can reduce a universally false query to False without asking
   -- Z3 for a model. Try zero inputs too, but still require a successful replay.
   if checksLedger c then
     for context in ValidContext.modelContexts c.toLimits model c.minting c.withdrawal ++
         ValidContext.modelContexts c.toLimits [] c.minting c.withdrawal do
-      if let some witness := replayContext (Queries.contextArgs context) then return witness
+      if let some witness ← replayContext (Queries.contextArgs context) then return witness
   else if c.inputs == "data" then
     let candidates := (model.filterMap PlutusCore.Smt.Model.dataBinding).map Prod.snd ++ [.I 0]
     for context in candidates do
-      if let some witness := replayContext (Queries.contextArgs context) then
+      if let some witness ← replayContext (Queries.contextArgs context) then
         return witness
   else if c.inputs == "data3" then
     let bindings := model.filterMap PlutusCore.Smt.Model.dataBinding
@@ -417,24 +470,31 @@ def replayWitness (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Pro
     for (datum, redeemer, context) in candidates do
       let input := Json.mkObj [("datum", PlutusCore.Data.toDetailedJson datum),
         ("redeemer", PlutusCore.Data.toDetailedJson redeemer), ("context", PlutusCore.Data.toDetailedJson context)]
-      if let some witness := replay (Queries.dataArgs datum redeemer context) input then
+      if let some witness ← replay (Queries.dataArgs datum redeemer context) input then
         return witness
   else
     let candidates := model.filterMap modelInteger ++ [0]
     for n in candidates do
-      if let some witness := replay (Queries.args n) (toJson n) then
+      if let some witness ← replay (Queries.args n) (toJson n) then
         return witness
   let kind := if c.inputs == "integer" then "an integer" else "a Data"
   return Json.mkObj [("replayed", toJson false), ("model", toJson (model.map String.trim)),
     ("reason", toJson s!"Could not extract and replay {kind} witness from Blaster's model.")]
 
+def replayWitness (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
+    (model : List String) (reverse := false) (acceptanceOnly := false)
+    (convert : Option ReplayConverter := none) : Json :=
+  match replayWitnessChecked c oldProgram newProgram model reverse acceptanceOnly convert with
+  | .ok witness => witness
+  | .error reason => Json.mkObj [("replayed", toJson false), ("reason", toJson reason)]
+
 def replayCounterexample (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
-    (model : List String) (reverse := false) : Json :=
-  replayWitness c oldProgram newProgram model reverse
+    (model : List String) (reverse := false) (convert : Option ReplayConverter := none) : Json :=
+  replayWitness c oldProgram newProgram model reverse false convert
 
 def replayOldAcceptance (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
-    (model : List String) : Json :=
-  replayWitness c oldProgram newProgram model false true
+    (model : List String) (convert : Option ReplayConverter := none) : Json :=
+  replayWitness c oldProgram newProgram model false true convert
 
 private def replayConfirmed (witness : Json) : Bool :=
   (witness.getObjValAs? Bool "replayed").toOption == some true
@@ -457,7 +517,7 @@ private def runDispatchQuery (c : Config) (goal : MetaM Expr) (name : String)
 A result is promoted to the original domain only after independent native replay.
 An unsuccessful search is followed by an exhaustive proof partition. -/
 private def searchDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
-    (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
+    (convert : Option ReplayConverter) (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) : MetaM (Option (Array Blaster.Smt.Result)) := do
   let plan := queries c
   let mut tried : Array Json := #[]
@@ -480,7 +540,7 @@ private def searchDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC
       let probe := { c with
         datum := candidate.datum.value "dispatch_datum" bindings
         redeemer := candidate.redeemer.value "dispatch_redeemer" bindings }
-      if replayConfirmed (replayCounterexample probe oldProgram newProgram model reverse) then some model else none
+      if replayConfirmed (replayCounterexample probe oldProgram newProgram model reverse convert) then some model else none
     observer.message s!"Starting: {label}: {candidate.describe}"
     for (query, queryIndex) in plan.zipIdx do
       unless query.name.endsWith "no_acceptance_regression" do continue
@@ -518,7 +578,7 @@ private def searchDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC
 previous guards. The final part is their complement. Discovery limits therefore
 cannot omit inputs from a proof. Counterexamples still require native replay. -/
 private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
-    (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
+    (convert : Option ReplayConverter) (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) :
     MetaM (Array (Option Blaster.Smt.Result) × Option (List String)) := do
   let plan := queries c
@@ -553,7 +613,7 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
     -- whether that case is useful for proving preservation.
     if oldAcceptanceModel.isNone then
       if let some model := candidate.bind (·.model []) then
-        if replayConfirmed (replayOldAcceptance c oldProgram newProgram model) then
+        if replayConfirmed (replayOldAcceptance c oldProgram newProgram model convert) then
           oldAcceptanceModel := some model
     observer.message s!"Starting: {label}: {(candidate.map Dispatch.Case.describe).getD "all inputs not covered by earlier cases"}"
     for (query, queryIndex) in comparisons do
@@ -565,7 +625,7 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
       outcomes := outcomes ++ [(query.name, toJson resultStatus)]
       unless result matches .Valid do allValid := allValid.set! queryIndex false
       if let .Falsified model := result then
-        if replayConfirmed (replayCounterexample c oldProgram newProgram model (query.sides[0]? == some 1)) then
+        if replayConfirmed (replayCounterexample c oldProgram newProgram model (query.sides[0]? == some 1) convert) then
           let record := caseReport outcomes [("replayed", toJson true)]
           tried := tried.push record
           if let some ref := info then ref.set (summary tried record #[] false)
@@ -589,7 +649,7 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
   return (cached, oldAcceptanceModel)
 
 private def synthesizeOldAcceptance (c : Config)
-    (oldProgram newProgram : PlutusCore.UPLC.Term.Program) (programs : Array Expr)
+    (oldProgram newProgram : PlutusCore.UPLC.Term.Program) (convert : Option ReplayConverter) (programs : Array Expr)
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) :
     MetaM (Option (List String)) := do
   let progress := observer.message
@@ -601,7 +661,7 @@ private def synthesizeOldAcceptance (c : Config)
     let result ← Solver.runQuery goal "old_acceptance_witness_search" c.timeout true diagnostics
       observer c.solverJobs c.solverSeed
     if let .Falsified bindings := result then
-      if replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings) then return some bindings
+      if replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings convert) then return some bindings
     return none
   let predicate ← queryPredicate c query programs
   let fast := !c.usesV2 && c.datum.isNone && c.redeemer.isNone &&
@@ -630,7 +690,7 @@ private def synthesizeOldAcceptance (c : Config)
           ["input0Quantity: 1"] else []
       let bindings := bindings ++ aliases ++ sharedDatum.flatMap (fun value =>
         names.map fun name => name ++ ": " ++ value)
-      if replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings) then
+      if replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings convert) then
         progress "Finished: ledger-valid OLD acceptance confirmed by native replay"
         return some bindings
       else progress "Finished: structured witness model failed validated replay"
@@ -645,7 +705,9 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
     (checkedResults : Option (IO.Ref (Array (Option Blaster.Smt.Result))) := none)
     (diagnostics : Option (IO.Ref (Array (String × Json))) := none)
     (observer : Solver.Observer := {})
-    (dispatchInfo : Option (IO.Ref Json) := none) : IO (Array Blaster.Smt.Result × Option (List String)) := do
+    (dispatchInfo : Option (IO.Ref Json) := none) (convert : Option ReplayConverter := none) : IO (Array Blaster.Smt.Result × Option (List String)) := do
+  if c.newContext.isSome && convert.isNone then
+    throw (IO.userError "The context converter is unavailable.")
   let progress := observer.message
   let programs := #[toExpr oldProgram, toExpr newProgram]
   let plan := queries c
@@ -657,9 +719,9 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
     let (dispatchResults, oldAcceptanceModel) ← if c.splitDispatch && c.mode == "validator" then
         do
           let discovery := Dispatch.discover c.toLimits oldProgram newProgram c.dispatchCaseLimit
-          if let some found ← searchDispatch c oldProgram newProgram programs discovery dispatchInfo diagnostics observer then
+          if let some found ← searchDispatch c oldProgram newProgram convert programs discovery dispatchInfo diagnostics observer then
             pure (found.map some, none)
-          else proveDispatch c oldProgram newProgram programs discovery dispatchInfo diagnostics observer
+          else proveDispatch c oldProgram newProgram convert programs discovery dispatchInfo diagnostics observer
       else pure (#[], none)
     if plan.zipIdx.any (fun (query, index) => query.sides.size == 2 &&
         ((dispatchResults[index]?).getD none matches some (.Falsified _))) then
@@ -678,7 +740,7 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
         break
       if query.name == "old_rejected" && comparisonsProved results then
         progress "Starting: looking for an OLD-accepting replay"
-        let witness := replayOldAcceptance c oldProgram newProgram []
+        let witness := replayOldAcceptance c oldProgram newProgram [] convert
         if replayConfirmed witness then
           progress "Skipping: old_rejected (OLD acceptance confirmed by native replay)"
           if c.equivalence then progress "Skipping: new_rejected (both comparisons proved)"
@@ -706,7 +768,7 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
       progress s!"Finished: {query.name}: {status primary}"
       if c.mode == "validator" && query.sides.size == 2 then
         if let .Falsified model := primary then
-          let witness := replayCounterexample c oldProgram newProgram model (query.sides[0]? == some 1)
+          let witness := replayCounterexample c oldProgram newProgram model (query.sides[0]? == some 1) convert
           if replayConfirmed witness then
             skipRemaining results.size "regression confirmed by native replay"
             break
@@ -726,8 +788,8 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
         let bindings := match rejection with
           | .Falsified model => model
           | _ => []
-        unless replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings) do
-          if let some model ← synthesizeOldAcceptance c oldProgram newProgram programs diagnostics observer then
+        unless replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings convert) do
+          if let some model ← synthesizeOldAcceptance c oldProgram newProgram convert programs diagnostics observer then
             -- A replayed witness refutes universal rejection when that query was enabled.
             if oldIndex < results.size then
               results := results.set! oldIndex (.Falsified model)
@@ -781,7 +843,10 @@ def classifyFunction (c : Config) (results : Array Blaster.Smt.Result)
 def classify (c : Config) (results : Array Blaster.Smt.Result)
     (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
     (domainWitness : Option PlutusCore.Data.Data := none)
-    (oldAcceptanceModel : Option (List String) := none) : Json := Id.run do
+    (oldAcceptanceModel : Option (List String) := none)
+    (convert : Option ReplayConverter := none) : Json := Id.run do
+  if c.newContext.isSome && convert.isNone then
+    return report "error" "The context converter is unavailable."
   if c.mode == "function" then return classifyFunction c results oldProgram newProgram
   let names := queryNames c
   let result := fun name => results[names.idxOf name]?.getD .Undetermined
@@ -809,7 +874,7 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
   let mut diagnostic : Option Json := none
   for (reverse, candidate) in candidates do
     if let .Falsified model := candidate then
-      let witness := replayCounterexample c oldProgram newProgram model reverse
+      let witness := replayCounterexample c oldProgram newProgram model reverse convert
       if replayConfirmed witness then
         regression := some witness
         break
@@ -859,8 +924,14 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
       let model := match rejectionResult with
         | .Falsified model => model
         | _ => oldAcceptanceModel.getD []
-      let witness := replayOldAcceptance c oldProgram newProgram model
+      let witness := replayOldAcceptance c oldProgram newProgram model convert
       if replayConfirmed witness then
+        if c.newContext.isSome then
+          let newAccepts := (witness.getObjVal? "new").toOption.bind fun outcome =>
+            (outcome.getObjValAs? Bool "accepts").toOption
+          if newAccepts == some false then
+            verdict := "error"
+            explanation := "Native replay with the context converter contradicts symbolic acceptance preservation."
         acceptanceFields := [("old_acceptance_status", toJson "accepted"),
           ("old_acceptance_witness", witness)]
       else
@@ -906,6 +977,116 @@ private def validateProgramVersion (side language : String) :
   | .Program (.Version major minor patch) _ =>
     .error s!"{side} uses UPLC {major}.{minor}.{patch}, which is unsupported for {language} at protocol version 11. Expected UPLC 1.0.0 or 1.1.0."
 
+private def computationalConstants (value : Expr) : MetaM (Array Name) := do
+  let collect : StateT (Array Name) MetaM Unit := Meta.forEachExpr' value fun expression => do
+    if (← Meta.isProof expression) || (← Meta.isType expression) then return false
+    if let .const name _ := expression then modify (·.push name)
+    return true
+  return (← collect.run #[]).2
+
+/-- Reject computational dependencies that the kernel cannot unfold during replay. -/
+private def validateConverterDependencies (converter : Name) : MetaM Unit := do
+  let env ← getEnv
+  let mut pending := #[converter]
+  let mut visited : NameHashSet := {}
+  while !pending.isEmpty do
+    let name := pending.back!
+    pending := pending.pop
+    if visited.contains name then continue
+    visited := visited.insert name
+    let reject := fun reason =>
+      s!"context converter '{converter}' depends on '{name}', which {reason}"
+    let some info := env.find? name | throwError (reject "is unavailable to the symbolic checker")
+    if info.isUnsafe || info.isPartial then
+      throwError (reject "is unsafe or partial")
+    match info with
+    | .axiomInfo _ | .opaqueInfo _ => throwError (reject "has no transparent Lean definition")
+    | .defnInfo definition => pending := pending ++ (← computationalConstants definition.value)
+    | _ => pure ()
+
+private def converterWhnf (env : Environment) (expression : Expr) : Except String Expr :=
+  (Kernel.whnf env {} expression).mapError fun _ => "Lean could not reduce the context converter during replay."
+
+private partial def readConverterList (env : Environment) (readItem : Expr → Except String α)
+    (expression : Expr) : Except String (List α) := do
+  let value ← converterWhnf env expression
+  match value.getAppFn, value.getAppArgs with
+  | .const ``List.nil _, #[_] => return []
+  | .const ``List.cons _, #[_, head, tail] =>
+    return (← readItem head) :: (← readConverterList env readItem tail)
+  | _, _ => throw "The converter result did not reduce to a concrete list."
+
+private partial def readConverterNat (env : Environment) (expression : Expr) : Except String Nat := do
+  let value ← converterWhnf env expression
+  if let some n := value.rawNatLit? then return n
+  match value.getAppFn, value.getAppArgs with
+  | .const ``Nat.zero _, #[] => return 0
+  | .const ``Nat.succ _, #[n] => return (← readConverterNat env n) + 1
+  | _, _ => throw "The converter result did not reduce to a concrete natural number."
+
+private def readConverterInt (env : Environment) (expression : Expr) : Except String Int := do
+  let value ← converterWhnf env expression
+  match value.getAppFn, value.getAppArgs with
+  | .const ``Int.ofNat _, #[n] => return .ofNat (← readConverterNat env n)
+  | .const ``Int.negSucc _, #[n] => return .negSucc (← readConverterNat env n)
+  | _, _ => throw "The converter result did not reduce to a concrete integer."
+
+open PlutusCore.Data (Data)
+open PlutusCore.ByteString (ByteString)
+
+private def readConverterBytes (env : Environment) (expression : Expr) : Except String ByteString := do
+  let value ← converterWhnf env expression
+  let (.const ``ByteString.mk _, #[bytes]) := (value.getAppFn, value.getAppArgs)
+    | throw "The converter result did not reduce to a concrete byte string."
+  if let .lit (.strVal bytes) ← converterWhnf env bytes then return ⟨bytes⟩
+  let chars ← readConverterList env (fun char => do
+    return Char.ofNat (← readConverterNat env (mkApp (mkConst ``Char.toNat) char)))
+    (mkApp (mkConst ``String.toList) bytes)
+  return ⟨String.mk chars⟩
+
+private partial def readConverterData (env : Environment) (expression : Expr) : Except String Data := do
+  let value ← converterWhnf env expression
+  match value.getAppFn, value.getAppArgs with
+  | .const ``Data.Constr _, #[tag, fields] =>
+    return .Constr (← readConverterInt env tag) (← readConverterList env (readConverterData env) fields)
+  | .const ``Data.List _, #[fields] =>
+    return .List (← readConverterList env (readConverterData env) fields)
+  | .const ``Data.Map _, #[entries] =>
+    return .Map (← readConverterList env (fun entry => do
+      let pair ← converterWhnf env entry
+      let (.const ``Prod.mk _, #[_, _, key, value]) := (pair.getAppFn, pair.getAppArgs)
+        | throw "The converter result did not reduce to a concrete map entry."
+      return (← readConverterData env key, ← readConverterData env value)) entries)
+  | .const ``Data.I _, #[n] => return .I (← readConverterInt env n)
+  | .const ``Data.B _, #[bytes] => return .B (← readConverterBytes env bytes)
+  | _, _ => throw "The converter result did not reduce to concrete Plutus Data."
+
+/-- Reduce the converter application by its Lean definition. Only the resulting
+    Data crosses into native replay for ledger validation and argument encoding. -/
+private def replayConvertedArguments (env : Environment) (c : Config) (declaration : Name)
+    (args : List PlutusCore.UPLC.Term.Term) : Except String (Option (List PlutusCore.UPLC.Term.Term)) := do
+  let [.Const (.Data raw)] := args | return none
+  let expression := mkApp2 (mkConst ``Context.convertedContextData) (mkConst declaration) (toExpr raw)
+  let value ← converterWhnf env expression
+  match value.getAppFn, value.getAppArgs with
+  | .const ``Option.none _, #[_] => return none
+  | .const ``Option.some _, #[_, context] =>
+    let raw ← readConverterData env context
+    return Context.convertedArguments c.purpose (c.isV3 1) id (Queries.contextArgs raw)
+  | _, _ => throw "Lean could not reduce the converted context during replay."
+
+private def loadConverter (env : Environment) (c : Config) (declaration : Name) : IO ReplayConverter := do
+  let validate : MetaM Unit := do
+    unless (← getEnv).contains declaration do
+      throwError "unknown context converter '{declaration}'"
+    let fn := mkConst declaration
+    unless ← Meta.isDefEq (← Meta.inferType fn) (mkConst ``Context.Converter) do
+      throwError "context converter '{declaration}' must have type Equivalence.Context.Converter (ScriptContext → ScriptContext)"
+    validateConverterDependencies declaration
+  discard <| validate.run' |>.toIO
+    { fileName := "<context converter>", fileMap := default } { env }
+  return replayConvertedArguments env c declaration
+
 /-- Check two decoded programs. Observers are optional; library checks are silent
     by default. inspectQueries can export or inspect the initial and checked plan. -/
 def check (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
@@ -932,19 +1113,24 @@ def check (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
   progress "Starting: preparing symbolic checker"
   observer.reportPhase "preprocessing"
   initSearchPath toolchainRoot (moduleSearchPath.map FilePath.mk)
-  let env ← importModules #[{ module := `Equivalence.Queries }, { module := `Equivalence.ValidContext },
-    { module := `Equivalence.Dispatch.Partition }, { module := `Blaster }] {} (loadExts := true)
+  let imports : Array Import := #[`Equivalence.Queries, `Equivalence.ValidContext,
+    `Equivalence.Dispatch.Partition, `Blaster]
+  let imports := if let some conversion := c.newContext then
+    imports.push { module := conversion.module, importAll := true, isMeta := true }
+    else imports
+  let env ← importModules imports {} (loadExts := true)
+  let convert ← c.newContext.mapM (loadConverter env c ∘ ContextConversion.declaration)
   inspectQueries env #[]
   let checkedResults ← IO.mkRef #[]
   let diagnostics ← IO.mkRef #[]
   if c.skipOldRejected then progress "Skipping: old_rejected (--skip-old-rejected)"
   let dispatchInfo ← IO.mkRef Json.null
   let (results, oldAcceptanceModel) ←
-    solve env c oldProgram newProgram (some checkedResults) (some diagnostics) observer (some dispatchInfo)
+    solve env c oldProgram newProgram (some checkedResults) (some diagnostics) observer (some dispatchInfo) convert
   inspectQueries env (← checkedResults.get)
   progress "Starting: validating replay witnesses and classifying results"
   observer.reportPhase "validation"
-  let result := classify c results oldProgram newProgram domainWitness oldAcceptanceModel
+  let result := classify c results oldProgram newProgram domainWitness oldAcceptanceModel convert
   let dispatch ← dispatchInfo.get
   let result := if c.splitDispatch then result.setObjVal! "dispatch" dispatch else result
   let nativeProbe := ((dispatch.getObjVal? "winning_case").toOption.bind fun winner =>

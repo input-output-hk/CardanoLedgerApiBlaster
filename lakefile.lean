@@ -9,7 +9,7 @@ package «CardanoLedgerApi» where
   -- Blaster includes constructor-value caching and early list lookups.
   -- Blaster requires Z3 with the recfun-finder simplifier.
   require PlutusCore from git "https://github.com/input-output-hk/PlutusCoreBlaster" @ "6aa4ad745990a504ec28d9da87ff62ba7c9f7f90"
-  require Blaster from git "https://github.com/input-output-hk/Lean-blaster" @ "e3813921d1a16872fe16b4a5f3a68430a7105e54"
+  require Blaster from git "https://github.com/input-output-hk/Lean-blaster" @ "12e552a116cd245a0939edd4bc88065af574b435"
 
 @[default_target]
 lean_lib «CardanoLedgerApi» where

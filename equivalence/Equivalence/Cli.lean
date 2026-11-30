@@ -47,6 +47,7 @@ Validator mode checks that NEW accepts every input accepted by OLD within the su
 Function mode compares returned constants and success/error outcomes, ignoring execution costs.
   --mode validator|function                             Default validator; function defaults to integer inputs, no budget
   --purpose spend|mint|withdraw                         Validator purpose for OLD and NEW (default spend)
+  --map-context-new MODULE DEFINITION                  Convert NEW's shared script context with a Lean definition
   --steps N                                             Execution step limit; analysis guard unless --bounded (default 100000)
   --bounded                                             Compare observations within step/budget limits; OLD results/acceptance preserved
 Budgeted checks use the bundled post-Conway cost model (V3: E; V1/V2: D).
@@ -79,6 +80,7 @@ Budgeted checks use the bundled post-Conway cost model (V3: E; V1/V2: D).
   --wall-timeout SECONDS                                Limit the complete check, including preprocessing (default 180)
   --emit-lean FILE                                      Save the checked Lean queries for inspection
   --emit-assurance DIR                                  Write assurance.json and comparison.json to a new directory (NEW must be a blueprint)
+                                                        Incompatible with --map-context-new
   --json                                                Emit a JSON report
   -h, --help                                            Show this help
 
@@ -138,6 +140,15 @@ private def inferFormat (path : String) : Option String :=
   else if path.endsWith ".json" then some "blueprint"
   else none
 
+private def converterName (value : String) : Except String Name := do
+  let error := s!"--map-context-new expects a Lean module and declaration name, got '{value}'"
+  let parts := Syntax.splitNameLit value.toSubstring
+  if parts.isEmpty then throw error
+  parts.foldlM (init := .anonymous) fun name part =>
+    match part.toName with
+    | .str .anonymous component => pure (.str name component)
+    | _ => throw error
+
 def parse (c : Config) : List String → Except String Config
   | [] => do
     unless c.scripts.size == 2 do throw "expected old and new script paths"
@@ -150,6 +161,8 @@ def parse (c : Config) : List String → Except String Config
     if c.mode == "function" && c.maximaSpecified then
       throw "transaction count limits are validator options"
     c.toConfig.validate
+    if c.emitAssurance.isSome && c.newContext.isSome then
+      throw "--emit-assurance cannot be combined with --map-context-new"
     for f in [c.format, c.oldFormat.getD c.format, c.newFormat.getD c.format] do
       unless formats.contains f do throw s!"unsupported format: {f}"
     if c.oldValidator.isSome && c.oldFormat.getD c.format != "blueprint" then
@@ -163,6 +176,10 @@ def parse (c : Config) : List String → Except String Config
   | "--bounded" :: rest => parse { c with bounded := true } rest
   | "--mode" :: v :: rest => parse { c with mode := v } rest
   | "--purpose" :: v :: rest => parse { c with purpose := v } rest
+  | "--map-context-new" :: module :: declaration :: rest => do
+    let conversion : Checker.ContextConversion :=
+      { module := ← converterName module, declaration := ← converterName declaration }
+    parse { c with newContext := some conversion } rest
   | "--steps" :: v :: rest => do parse { c with steps := ← natOption "--steps" v true } rest
   | "--equivalence" :: rest => parse { c with equivalence := true } rest
   | "--budget" :: cpu :: memory :: rest => do
@@ -290,22 +307,57 @@ private def readInput (path : FilePath) (format : String) (selector language : O
 def readProgram (path format : String) : IO PlutusCore.UPLC.Term.Program := do
   return (← readInput path format none none).1
 
-private def sourceHeader (c : Config) (oldInput newInput : AssuranceExport.Input) : IO String := do
-  let scriptDecl (name language : String) (input : AssuranceExport.Input) : IO String := do
+private def checkLeanExportPath (output : FilePath) (inputs : IO (Array FilePath)) (kind : String) : IO Unit := do
+  if let .ok outputPath ← (IO.FS.realPath output).toBaseIO then
+    for input in ← inputs do
+      if outputPath == (← IO.FS.realPath input) then
+        throw (IO.userError s!"--emit-lean would overwrite {kind}: {input}")
+
+private def loadedModuleFiles (env : Environment) : IO (Array FilePath) := do
+  let sourceRoots := (← getSrcSearchPath) ++ [← IO.currentDir, FilePath.mk toolchainRoot / "src" / "lean"]
+  let mut files := #[]
+  for imported in env.header.modules do
+    let olean ← findOLean imported.module
+    files := files.push olean
+    for path in #[OLeanLevel.server.adjustFileName olean, OLeanLevel.private.adjustFileName olean,
+        olean.withExtension "ir", olean.withExtension "lean"] do
+      if ← path.pathExists then files := files.push path
+    for root in sourceRoots do
+      let source := modToFilePath root imported.module "lean"
+      if ← source.pathExists then files := files.push source
+  return files
+
+private def exportNamespace : Name := `UplcEquivExport
+
+private def freshExportNamespace (env : Environment) : Name := Id.run do
+  let mut name := exportNamespace
+  let mut suffix := 0
+  while env.isNamespace name || env.contains name do
+    suffix := suffix + 1
+    name := .mkSimple s!"{exportNamespace}{suffix}"
+  return name
+
+private def sourceHeader (c : Config) (oldInput newInput : AssuranceExport.Input) :
+    IO (Name → String) := do
+  let scriptDecl (language : String) (input : AssuranceExport.Input) : IO (Name → String) := do
     let embedded := if let some script := input.blueprint then
         some ("singleCborEncodedScriptFromHexM", script.code)
       else if input.format == "flat" then
         some ("flatEncodedScriptFromHexM", Cryptograph.String.uint8ListToHex input.bytes.toList)
       else none
     if let some (decoder, hex) := embedded then
-      return s!"abbrev {name} : PlutusCore.UPLC.PlutusScript.PlutusScript := " ++
+      return fun name => s!"abbrev {name} : PlutusCore.UPLC.PlutusScript.PlutusScript := " ++
         s!"⟨.{language}, {decoder} {toJson hex |>.compress}⟩\n"
     let path ← IO.FS.realPath input.path
-    return s!"#import_uplc {name} {language} {input.format} {toJson path.toString |>.compress}\n"
-  let old ← scriptDecl "old" (c.toConfig.languageFor 0) oldInput
-  let new ← scriptDecl "new" (c.toConfig.languageFor 1) newInput
-  return "import Equivalence.Queries\nimport Equivalence.ValidContext\nimport Blaster\nopen Equivalence.Queries\n" ++
-    old ++ new
+    return fun name => s!"#import_uplc {name} {language} {input.format} {toJson path.toString |>.compress}\n"
+  let old ← scriptDecl (c.toConfig.languageFor 0) oldInput
+  let new ← scriptDecl (c.toConfig.languageFor 1) newInput
+  let converter := (c.newContext.map fun conversion =>
+    let moduleName := Name.toStringWithSep "." true conversion.module (fun _ => true)
+    s!"import {moduleName}\n").getD ""
+  return fun namespaceName =>
+    "import Equivalence.Queries\nimport Equivalence.ValidContext\nimport Blaster\n" ++
+    converter ++ "open Equivalence.Queries\n" ++ old (namespaceName ++ `old) ++ new (namespaceName ++ `new)
 
 /-- Replace the directory entry so a hard link cannot redirect the write into an input script. -/
 private def writeLeanExport (path : FilePath) (source : String) : IO Unit := do
@@ -325,23 +377,26 @@ private def writeLeanExport (path : FilePath) (source : String) : IO Unit := do
 
 /-- An identity check needs neither recursive evaluation nor an SMT solver.
     Export a kernel-checkable proof of the same function query. -/
-private def emitIdenticalSource (c : Config) (header : String) : IO Unit := do
+private def emitIdenticalSource (c : Config) (header : Name → String) : IO Unit := do
   let some file := c.emitLean | return
   let some query := (queries c)[0]?
     | throw <| IO.userError "No function query to export"
   let (cpu, memory) := c.budget.getD (0, 0)
   let binders := if c.inputs == "data3" then "datum redeemer context" else "input"
-  writeLeanExport file (header ++
-    s!"\n-- Identical decoded programs establish equivalence without evaluating them.\nexample : {query.declaration} old.script new.script {cpu} {memory} {c.toConfig.isV3 0} {c.budget.isSome} {c.steps} := by\n  intro {binders}\n  exact Or.inl rfl\n")
+  writeLeanExport file (header exportNamespace ++
+    s!"\n-- Identical decoded programs establish equivalence without evaluating them.\nexample : {query.declaration} {exportNamespace}.old.script {exportNamespace}.new.script {cpu} {memory} {c.toConfig.isV3 0} {c.budget.isSome} {c.steps} := by\n  intro {binders}\n  exact Or.inl rfl\n")
 
-private def emitSource (env : Environment) (c : Config) (header : String)
+private def emitSource (env : Environment) (c : Config) (header : Name → String)
     (checkedResults : Array (Option Blaster.Smt.Result) := #[])
     (diagnostics : Json := .null) : IO Unit := do
   let some file := c.emitLean | return
+  if c.newContext.isSome then
+    checkLeanExportPath file (loadedModuleFiles env) "a Lean module input"
   -- A subset countermodel falsifies the original property, but the original
   -- unspecialized solver need not reproduce that result within the same timeout.
   let exploratory := c.splitDispatch || checkedResults.isEmpty
-  let header := header ++ if c.splitDispatch then
+  let namespaceName := freshExportNamespace env
+  let header := header namespaceName ++ if c.splitDispatch then
     "\n-- Dispatch uses an exhaustive partition, including its catch-all. The original\n-- full-domain queries below are exploratory. See the JSON dispatch field for\n-- per-case results and partition proofs.\n" else ""
   let chunks ← (queries c).toList.zipIdx.filterMapM fun (query, i) => do
     -- Skip queries derived logically or short-circuited by a native witness.
@@ -353,8 +408,8 @@ private def emitSource (env : Environment) (c : Config) (header : String)
       | _ => ""
     let action : MetaM Format := do
       let scriptType := mkConst ``PlutusCore.UPLC.PlutusScript.PlutusScript
-      Meta.withLocalDeclD `old scriptType fun old =>
-        Meta.withLocalDeclD `new scriptType fun new => do
+      Meta.withLocalDeclD (namespaceName ++ `old) scriptType fun old =>
+        Meta.withLocalDeclD (namespaceName ++ `new) scriptType fun new => do
           let field := mkConst ``PlutusCore.UPLC.PlutusScript.PlutusScript.script
           let programs := #[mkApp field old, mkApp field new]
           let expression ← if c.mode == "validator" then queryPredicate c query programs
@@ -449,12 +504,9 @@ def run (c : Config) : IO Json := do
   let (newProgram, newInput) ← readInput (← inputPath c.scripts[1]!) (c.newFormat.getD c.format)
     c.newValidator (some (c.toConfig.languageFor 1)) c.emitAssurance.isSome purpose
   let header ← if let some output := c.emitLean then do
-    if let .ok outputPath ← (IO.FS.realPath output).toBaseIO then
-      for script in c.scripts do
-        if outputPath == (← IO.FS.realPath script) then
-          throw (IO.userError s!"--emit-lean would overwrite an input script: {script}")
+    checkLeanExportPath output (pure (c.scripts.map FilePath.mk)) "an input script"
     sourceHeader c oldInput newInput
-    else pure ""
+    else pure (fun _ => "")
   let checkedExport ← IO.mkRef (none : Option (Environment × Array (Option Blaster.Smt.Result)))
   let inspectQueries := fun env results => do
     if c.emitLean.isSome then

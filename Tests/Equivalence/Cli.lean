@@ -116,6 +116,16 @@ open _root_.Equivalence.Cli (parse)
   unless c.mode == "validator" && c.bounded && c.budget.isNone && c.steps == 100 do
     throw <| IO.userError "Unexpected step-bounded validator defaults"
 
+#eval show IO Unit from do
+  let args := ["old", "new", "--bounded", "--map-context-new"]
+  let c ← IO.ofExcept (Cli.parse {} (args ++ ["Migration₂.Tools!", "Migration₂.«one.two».v₂ToV₃?"]))
+  let some conversion := c.newContext | throw (IO.userError "Expected a context converter")
+  unless conversion.module == `Migration₂.Tools! && conversion.declaration == `Migration₂.«one.two».v₂ToV₃? do
+    throw (IO.userError "Expected Lean identifiers to retain their exact name components")
+  for invalid in ["", "Migration..convert", "Migration.1", "Migration.«unfinished", "Migration.convert extra"] do
+    unless (Cli.parse {} (args ++ [invalid, "convert"])).toOption.isNone do
+      throw (IO.userError s!"Invalid converter module accepted: '{invalid}'")
+
 -- Integer shorthand and alternate spellings share the explicit Data representation.
 #eval show IO Unit from do
   let cases : List (String × String) := [
