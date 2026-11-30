@@ -185,6 +185,7 @@ private def resultText (value : Json) : String := Id.run do
   let result := field value "result"
   let detail := match kind with
     | some "error" => "error"
+    | some "invalid_context" => "converted context failed validation, validator skipped"
     | some "budget_exhausted" => "budget exhausted"
     | some "unfinished" => "step limit reached"
     | some other => other
@@ -215,7 +216,9 @@ def counterexample (validator : Bool) (witness : Json) : String := Id.run do
     lines := lines ++ ["  Replay: " ++ if replayed then "confirmed" else "unconfirmed"]
   if let some validity := field witness "ledger_validity" then
     if let .ok valid := validity.getObjValAs? Bool "valid" then
-      lines := lines ++ ["  Ledger validation: " ++ if valid then "valid (ledger model)" else "invalid"]
+      let label := if (field witness "new_context_valid").isSome then "Shared context ledger validation"
+        else "Ledger validation"
+      lines := lines ++ ["  " ++ label ++ ": " ++ if valid then "valid (ledger model)" else "invalid"]
   if let some input := field witness "input" then
     if validator then
       if let some rendered := context input then

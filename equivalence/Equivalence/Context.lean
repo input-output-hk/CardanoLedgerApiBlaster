@@ -9,6 +9,8 @@ Unpacks the shared spending frame and supplies a concrete ledger-model-valid exa
 
 namespace Equivalence.Context
 
+open CardanoLedgerApi
+open CardanoLedgerApi.IsData.Class (toTerm)
 open PlutusCore.Data (Data)
 open PlutusCore.ByteString (ByteString)
 open PlutusCore.UPLC.Term (Term Program)
@@ -119,6 +121,44 @@ structure SpendingFrame where
   redeemer : Data
   unused : RawUnusedTxInfo
   earlierRedeemers : List (Data × Data)
+
+/-- Transform the typed ledger context before encoding NEW's arguments. -/
+abbrev Converter := Ledger.ScriptContext → Ledger.ScriptContext
+
+/-- Encode the transformed context so kernel reduction can pass it to native replay. -/
+def convertedContextData (convert : Converter) (raw : Data) : Option Data :=
+  (Ledger.decode raw).map (CardanoLedgerApi.IsData.Class.IsData.toData ∘ convert)
+
+/-- Change the current redeemer and its corresponding transaction map entry. -/
+def mapRedeemer (f : Data → Data) (ctx : Ledger.ScriptContext) : Ledger.ScriptContext :=
+  let purpose := ctx.scriptContextScriptInfo.toScriptPurpose
+  let redeemer := f ctx.scriptContextRedeemer
+  let tx := ctx.scriptContextTxInfo
+  -- Ledger-valid keys are unique. Reuse the tail after the current entry.
+  let rec replace : V3.Contexts.RedeemerMap → V3.Contexts.RedeemerMap
+    | [] => []
+    | entry :: rest =>
+      if entry.1 == purpose then (entry.1, redeemer) :: rest
+      else entry :: replace rest
+  { ctx with
+    scriptContextRedeemer := redeemer
+    scriptContextTxInfo := { tx with txInfoRedeemers := replace tx.txInfoRedeemers } }
+
+/-- Change the current spending datum and store it inline on the spent input. -/
+def mapDatum (f : Data → Data) (ctx : Ledger.ScriptContext) : Ledger.ScriptContext :=
+  match ctx.scriptContextScriptInfo with
+  | .SpendingScript reference (some datum) =>
+    let datum := f datum
+    let tx := ctx.scriptContextTxInfo
+    let inputs := tx.txInfoInputs.map fun input =>
+      if input.txInInfoOutRef == reference then
+        let resolved := { input.txInInfoResolved with txOutDatum := .OutputDatum datum }
+        { input with txInInfoResolved := resolved }
+      else input
+    { ctx with
+      scriptContextScriptInfo := .SpendingScript reference (some datum)
+      scriptContextTxInfo := { tx with txInfoInputs := inputs } }
+  | _ => ctx
 
 /-- Split the redeemer map at the current entry, preserving both sides.
     Preserve malformed non-map fields, as spendingContext does. -/
@@ -263,6 +303,69 @@ def validWithdrawalArguments (useV2 useV3 : Bool) (args : List Term) : Bool :=
 
 def withdrawalArguments (v3 : Bool) (args : List Term) : List Term :=
   if v3 then args else (v2WithdrawalArguments args).getD []
+
+private def projectReference (reference : V3.TxOutRef) : V2.TxOutRef :=
+  ⟨reference.txOutRefId, reference.txOutRefIdx⟩
+
+private def projectPurpose : V3.Contexts.ScriptPurpose → Option V2.Contexts.ScriptPurpose
+  | .Spending reference => some (.Spending (projectReference reference))
+  | .Minting symbol => some (.Minting symbol)
+  | .Rewarding credential => some (.Rewarding (.StakingHash credential))
+  | _ => none
+
+private def projectTxInfo (tx : V3.Contexts.TxInfo) : Option V2.Contexts.TxInfo := do
+  -- The supported projection has no V3 certificate or governance fields.
+  unless tx.txInfoTxCerts.isEmpty && tx.txInfoVotes == [] &&
+      tx.txInfoProposalProcedures.isEmpty && tx.txInfoCurrentTreasuryAmount == .Constr 1 [] &&
+      tx.txInfoTreasuryDonation == .Constr 1 [] do none
+  let projectInput := fun (input : V3.Contexts.TxInInfo) =>
+    (⟨projectReference input.txInInfoOutRef, input.txInInfoResolved⟩ : V2.Contexts.TxInInfo)
+  let redeemers ← tx.txInfoRedeemers.mapM fun (purpose, value) => do
+    return (← projectPurpose purpose, value)
+  return {
+    txInfoInputs := tx.txInfoInputs.map projectInput
+    txInfoReferenceInputs := tx.txInfoReferenceInputs.map projectInput
+    txInfoOutputs := tx.txInfoOutputs
+    txInfoFee := V2.lovelaceValue tx.txInfoFee
+    txInfoMint := List.append (V2.lovelaceValue 0) tx.txInfoMint
+    txInfoDCert := []
+    txInfoWdrl := tx.txInfoWdrl.map fun (credential, amount) => (.StakingHash credential, amount)
+    txInfoValidRange := tx.txInfoValidRange
+    txInfoSignatories := tx.txInfoSignatories
+    txInfoRedeemers := redeemers
+    txInfoData := tx.txInfoData
+    txInfoId := tx.txInfoId }
+
+/-- Check the transformed context in NEW's ledger model and encode its arguments. -/
+def convertedArguments (purpose : String) (v3 : Bool) (convert : Converter) :
+    List Term → Option (List Term)
+  | [.Const (.Data raw)] => do
+    let ctx := convert (← Ledger.decode raw)
+    if v3 then
+      let valid := if purpose == "mint" then V3.Contexts.validMintingContext ctx
+        else if purpose == "withdraw" then V3.Contexts.validRewardingContext ctx
+        else V3.Contexts.validSpendingContext ctx
+      if valid then some [toTerm ctx] else none
+    else
+      let tx ← projectTxInfo ctx.scriptContextTxInfo
+      let target ← projectPurpose ctx.scriptContextScriptInfo.toScriptPurpose
+      let v2 := (⟨tx, target⟩ : V2.Contexts.ScriptContext)
+      let redeemer := ctx.scriptContextRedeemer
+      match ctx.scriptContextScriptInfo with
+      | .SpendingScript _ (some datum) =>
+        let input : V2.Contexts.SpendingInput := ⟨datum, redeemer, v2⟩
+        if purpose == "spend" && V2.Contexts.validSpendingContext input then
+          some (V2.Contexts.spendingInputs input) else none
+      | .MintingScript _ =>
+        let input : V2.Contexts.MintingInput := ⟨redeemer, v2⟩
+        if purpose == "mint" && V2.Contexts.validMintingContext input then
+          some (V2.Contexts.mintingInputs input) else none
+      | .RewardingScript _ =>
+        let input : V2.Contexts.RewardingInput := ⟨redeemer, v2⟩
+        if purpose == "withdraw" && V2.Contexts.validRewardingContext input then
+          some (V2.Contexts.rewardingInputs input) else none
+      | _ => none
+  | _ => none
 
 /-- One concrete member of the generic valid-context domain. These choices
     witness nonemptiness; they impose no restrictions on the symbolic domain. -/

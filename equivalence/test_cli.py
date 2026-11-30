@@ -825,12 +825,83 @@ class CheckerProcess(unittest.TestCase):
                 cwd=ROOT, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = emitted.read_text()
-            self.assertIn("#import_uplc old PlutusV2", source)
-            self.assertIn("#import_uplc new PlutusV3", source)
+            self.assertIn("#import_uplc UplcEquivExport.old PlutusV2", source)
+            self.assertIn("#import_uplc UplcEquivExport.new PlutusV3", source)
             self.assertIn("shared_context%", source)
             checked = subprocess.run(["lake", "env", "lean", str(emitted)], cwd=ROOT,
                                      capture_output=True, text=True, timeout=30)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+    def test_converter_names_do_not_collide_with_lean_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            module = directory / "ConversionNameCollision₂.lean"
+            olean = module.with_suffix(".olean")
+            keyword_module = directory / "import.lean"
+            keyword_module.write_text(f"import {module.stem}\n")
+            sources = directory / "src"
+            sources.mkdir()
+            helper = sources / "ConversionNameCollisionHelpers.lean"
+            helper_olean = directory / helper.with_suffix(".olean").name
+            helper.write_text(
+                "import Equivalence.Context\n"
+                "def helperConverter : Equivalence.Context.Converter := id\n"
+            )
+            module.write_text(
+                f"import {helper.stem}\n"
+                "def old : Equivalence.Context.Converter := helperConverter\n"
+                "def new : Nat := 0\n"
+                "def v₂ToV₃!? : Equivalence.Context.Converter := old\n"
+                "namespace UplcEquivExport\n"
+                "def old : Nat := 1\n"
+                "end UplcEquivExport\n"
+            )
+            env = dict(os.environ)
+            env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(directory), env.get("LEAN_PATH"))))
+            env["LEAN_SRC_PATH"] = os.pathsep.join(filter(None, (str(sources), env.get("LEAN_SRC_PATH"))))
+            for source, output in ((helper, helper_olean), (module, olean),
+                                   (keyword_module, keyword_module.with_suffix(".olean"))):
+                compiled = subprocess.run(
+                    ["lake", "env", "lean", f"--root={source.parent}", "-o", str(output),
+                     str(source)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            old = directory / "v2.uplc"
+            new = directory / "v3.uplc"
+            emitted = directory / "comparison.lean"
+            old.write_text("(program 1.0.0 (lam datum (lam redeemer (lam ctx (con unit ())))))")
+            new.write_text("(program 1.1.0 (lam ctx (con unit ())))")
+            args = [str(CLI), str(old), str(new), "--language-old", "PlutusV2",
+                    "--bounded", "--steps", "300", "--max-inputs", "1", "--max-outputs", "0",
+                    "--max-signers", "0", "--json"]
+            originals = {path: path.read_bytes() for path in (olean, helper_olean, module, helper)}
+            symlink = directory / "converter-link.lean"
+            symlink.symlink_to(olean)
+            for output in (olean, symlink, helper_olean, module, helper):
+                with self.subTest(output=output.name):
+                    result = subprocess.run(
+                        [*args, "--map-context-new", module.stem, "v₂ToV₃!?", "--emit-lean", str(output)],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                    report = json.loads(result.stdout)
+                    self.assertEqual((result.returncode, report["verdict"]), (3, "error"), report)
+                    self.assertIn("--emit-lean would overwrite a Lean module input",
+                                  report["explanation"])
+                    for path, original in originals.items():
+                        self.assertEqual(path.read_bytes(), original)
+                    self.assertTrue(symlink.is_symlink())
+            emitted.write_text("-- Previous export\n")
+            for module_name in (f"«{module.stem}»", "«import»"):
+                with self.subTest(module=module_name):
+                    result = subprocess.run(
+                        [*args, "--map-context-new", module_name, "v₂ToV₃!?", "--emit-lean", str(emitted)],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["verdict"], "bounded_preserved", result.stdout)
+                    source = emitted.read_text()
+                    self.assertIn(f"\nimport {module_name}\n", source)
+                    self.assertIn("\n#blaster ", source)
+                    checked = subprocess.run(["lake", "env", "lean", str(emitted)], cwd=ROOT, env=env,
+                                             capture_output=True, text=True, timeout=60)
+                    self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 
     def test_v2_spending_lean_export(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -844,8 +915,8 @@ class CheckerProcess(unittest.TestCase):
                 cwd=ROOT, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = emitted.read_text()
-            self.assertIn("#import_uplc old PlutusV2", source)
-            self.assertIn("#import_uplc new PlutusV2", source)
+            self.assertIn("#import_uplc UplcEquivExport.old PlutusV2", source)
+            self.assertIn("#import_uplc UplcEquivExport.new PlutusV2", source)
             query = source.partition("\n#blaster ")[2].split("\n\n", 1)[0]
             self.assertIn("Context.validV2SpendingArguments args = true", query)
             checked = subprocess.run(["lake", "env", "lean", str(emitted)], cwd=ROOT,
@@ -1196,6 +1267,21 @@ class CheckerProcess(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout)["verdict"], "equivalent")
             self.assertIn("import Equivalence", existing.read_text())
+
+    def test_assurance_export_rejects_context_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "evidence"
+            result = subprocess.run(
+                [str(CLI), "missing.uplc", "missing.json", "--format-new", "blueprint",
+                 "--bounded", "--map-context-new", "Migration", "Migration.convert",
+                 "--emit-assurance", str(evidence), "--json"],
+                cwd=directory, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["verdict"], "error")
+            self.assertEqual(report["explanation"],
+                             "--emit-assurance cannot be combined with --map-context-new")
+            self.assertFalse(evidence.exists())
 
     def test_invalid_arguments_are_tool_errors(self):
         with tempfile.TemporaryDirectory() as directory:
