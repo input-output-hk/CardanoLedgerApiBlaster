@@ -84,6 +84,11 @@ def Config.languageFields (c : Config) : List (String × Json) :=
     [("language_old", toJson (c.languageFor 0)), ("language_new", toJson (c.languageFor 1))]
   else [("language", toJson (c.languageFor 0))]
 
+def Config.budgetJson (c : Config) : Json :=
+  match c.budget with
+  | some (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]
+  | none => .null
+
 /-- Steps restrict execution in bounded mode; otherwise they only guard analysis. -/
 def Config.stepLimitFields (c : Config) : List (String × Json) := [
   ("solver_seed", toJson (c.solverSeed.getD 0)), ("solver_workers", toJson c.solverJobs),
@@ -174,31 +179,71 @@ structure Query where
   declaration : Name
   sides : Array Nat
 
-def functionQueryName (c : Config) : String :=
+private inductive QueryId where
+  | functionEquivalent | boundedFunctionEquivalent | boundedFunctionPreserved
+  | preserved | reversePreserved | noRegression | reverseNoRegression
+  | oldRejected | newRejected
+  deriving BEq
+
+private def QueryId.name : QueryId → String
+  | .functionEquivalent => "function_equivalent"
+  | .boundedFunctionEquivalent => "bounded_function_equivalent"
+  | .boundedFunctionPreserved => "bounded_function_preserved"
+  | .preserved => "acceptance_preserved"
+  | .reversePreserved => "reverse_acceptance_preserved"
+  | .noRegression => "no_acceptance_regression"
+  | .reverseNoRegression => "reverse_no_acceptance_regression"
+  | .oldRejected => "old_rejected"
+  | .newRejected => "new_rejected"
+
+private def QueryId.description : QueryId → String
+  | .functionEquivalent => "comparing function outcomes and returned values"
+  | .boundedFunctionPreserved => "preserving OLD constant results within the supplied limits"
+  | .boundedFunctionEquivalent => "comparing bounded function observations (constant or none)"
+  | .oldRejected => "checking whether OLD rejects every input"
+  | .newRejected => "checking whether NEW rejects every input"
+  | .noRegression => "checking for an OLD-to-NEW acceptance regression"
+  | .preserved => "proving OLD-to-NEW acceptance preservation"
+  | .reverseNoRegression => "checking for a NEW-to-OLD acceptance regression"
+  | .reversePreserved => "proving NEW-to-OLD acceptance preservation"
+
+private def QueryId.query (id : QueryId) (declaration : Name) : Query :=
+  let sides := match id with
+    | .oldRejected => #[0]
+    | .newRejected => #[1]
+    | .reversePreserved | .reverseNoRegression => #[1, 0]
+    | _ => #[0, 1]
+  ⟨id.name, declaration, sides⟩
+
+-- Recover the identifier for callers supplying the public Query record.
+private def Query.id? (query : Query) : Option QueryId :=
+  ([.functionEquivalent, .boundedFunctionEquivalent, .boundedFunctionPreserved,
+    .preserved, .reversePreserved, .noRegression, .reverseNoRegression,
+    .oldRejected, .newRejected] : List QueryId).find? (·.name == query.name)
+
+private def Query.isNoRegression (query : Query) : Bool :=
+  match query.id? with
+  | some .noRegression | some .reverseNoRegression => true
+  | some _ => false
+  | none => query.name.endsWith "no_acceptance_regression"
+
+private def functionQueryId (c : Config) : QueryId :=
   if c.bounded then
-    if c.equivalence then "bounded_function_equivalent" else "bounded_function_preserved"
-  else "function_equivalent"
+    if c.equivalence then .boundedFunctionEquivalent else .boundedFunctionPreserved
+  else .functionEquivalent
+
+def functionQueryName (c : Config) : String := (functionQueryId c).name
 
 def Query.wantsCounterexample (query : Query) : Bool :=
-  query.name == "function_equivalent" || query.name == "bounded_function_equivalent" ||
-  query.name == "bounded_function_preserved" || query.name.endsWith "no_acceptance_regression" ||
-  query.name == "old_rejected" || query.name.endsWith "acceptance_preserved"
+  match query.id? with
+  | some id => id != .newRejected
+  | none => query.isNoRegression || query.name.endsWith "acceptance_preserved"
 
 def Query.description (query : Query) : String :=
-  match query.name with
-  | "function_equivalent" => "comparing function outcomes and returned values"
-  | "bounded_function_preserved" => "preserving OLD constant results within the supplied limits"
-  | "bounded_function_equivalent" => "comparing bounded function observations (constant or none)"
-  | "old_rejected" => "checking whether OLD rejects every input"
-  | "new_rejected" => "checking whether NEW rejects every input"
-  | "no_acceptance_regression" => "checking for an OLD-to-NEW acceptance regression"
-  | "acceptance_preserved" => "proving OLD-to-NEW acceptance preservation"
-  | "reverse_no_acceptance_regression" => "checking for a NEW-to-OLD acceptance regression"
-  | "reverse_acceptance_preserved" => "proving NEW-to-OLD acceptance preservation"
-  | _ => query.name
+  (query.id?.map QueryId.description).getD query.name
 
-/-- Domains choose declarations; the check determines query names and sides. -/
-def queries (c : Config) : Array Query :=
+/-- The selected domain determines the declaration for each query. -/
+private def queryPlan (c : Config) : Array (QueryId × Name) :=
   if c.mode == "function" then
     let declaration := if c.bounded && !c.equivalence then
         if c.inputs == "data" then ``Queries.dataBoundedFunctionPreserved
@@ -211,7 +256,7 @@ def queries (c : Config) : Array Query :=
       else if c.inputs == "data" then ``Queries.dataFunctionEquivalent
       else if c.inputs == "data3" then ``Queries.data3FunctionEquivalent
       else ``Queries.integerFunctionEquivalent
-    #[⟨functionQueryName c, declaration, #[0, 1]⟩]
+    #[(functionQueryId c, declaration)]
   else
     let (noRegression, preserved) := if c.minting then
         (``Queries.mintingNoAcceptanceRegression, ``Queries.mintingAcceptancePreserved)
@@ -220,38 +265,41 @@ def queries (c : Config) : Array Query :=
       else if c.usesV2 then
         (``Queries.spendingNoAcceptanceRegression, ``Queries.spendingAcceptancePreserved)
       else (``Queries.noAcceptanceRegression, ``Queries.acceptancePreserved)
-    let forward : Array Query := #[
-      ⟨"acceptance_preserved", preserved, #[0, 1]⟩,
-      ⟨"no_acceptance_regression", noRegression, #[0, 1]⟩]
-    let rejected := fun (name : String) (side : Nat) =>
-      #[Query.mk name c.rejectionDeclaration #[side]]
-    let comparisons := if c.equivalence then #[
-      ⟨"acceptance_preserved", preserved, #[0, 1]⟩,
-      ⟨"reverse_acceptance_preserved", preserved, #[1, 0]⟩,
-      ⟨"no_acceptance_regression", noRegression, #[0, 1]⟩,
-      ⟨"reverse_no_acceptance_regression", noRegression, #[1, 0]⟩]
-      else forward
-    comparisons ++ (if c.skipOldRejected then #[] else rejected "old_rejected" 0) ++
-      (if c.equivalence then rejected "new_rejected" 1 else #[])
+    let comparison (forward reverse : QueryId) (declaration : Name) : Array (QueryId × Name) :=
+      if c.equivalence then #[(forward, declaration), (reverse, declaration)]
+      else #[(forward, declaration)]
+    comparison .preserved .reversePreserved preserved ++
+      comparison .noRegression .reverseNoRegression noRegression ++
+      (if c.skipOldRejected then #[] else #[(.oldRejected, c.rejectionDeclaration)]) ++
+      (if c.equivalence then #[(.newRejected, c.rejectionDeclaration)] else #[])
+
+def queries (c : Config) : Array Query :=
+  (queryPlan c).map fun (id, declaration) => id.query declaration
 
 def queryNames (c : Config) : Array String := (queries c).map Query.name
 
+private def queryIndex? (plan : Array (QueryId × Name)) (id : QueryId) : Option Nat :=
+  plan.findIdx? (·.1 == id)
+
+private def queryResult (plan : Array (QueryId × Name)) (results : Array Blaster.Smt.Result)
+    (id : QueryId) : Blaster.Smt.Result :=
+  ((queryIndex? plan id).bind fun index => results[index]?).getD .Undetermined
+
 /-- Rejection settles only the direction starting at that script. -/
-def rejectionEvidence (c : Config) (query : Query) (results : Array Blaster.Smt.Result) : Option String :=
-  let name := if query.sides[0]? == some 0 then "old_rejected" else "new_rejected"
-  if query.name == name then none
-  else match results[(queryNames c).idxOf name]? with
-    | some .Valid => some name
-    | _ => none
+def rejectionEvidence (c : Config) (query : Query) (results : Array Blaster.Smt.Result) : Option String := do
+  let id := if query.sides[0]? == some 0 then QueryId.oldRejected else .newRejected
+  guard (query.id? != some id)
+  guard (queryResult (queryPlan c) results id matches .Valid)
+  return id.name
 
 /-- Rejection settles its own direction; preservation also implies no regression.
     These implications are checked by the Acceptance lemmas. -/
 def queryEvidence (c : Config) (query : Query) (results : Array Blaster.Smt.Result) : Option String :=
   (rejectionEvidence c query results).orElse fun _ => do
-    guard (query.name.endsWith "no_acceptance_regression")
-    let preserved := if query.sides[0]? == some 0 then "acceptance_preserved" else "reverse_acceptance_preserved"
-    guard (results[(queryNames c).idxOf preserved]? matches some .Valid)
-    return preserved
+    guard query.isNoRegression
+    let id := if query.sides[0]? == some 0 then QueryId.preserved else .reversePreserved
+    guard (queryResult (queryPlan c) results id matches .Valid)
+    return id.name
 
 private def baseInputDomain (c : Config) : String :=
   if c.minting then
@@ -317,14 +365,12 @@ private def convertedQuery (c : Config) (conversion : ContextConversion) (query 
       programs[side]!, mkRawNatLit cpu, mkRawNatLit memory, toExpr (c.isV3 side),
       toExpr c.bounded, toExpr c.budget.isSome, mkRawNatLit c.steps]
   let first ← observation query.sides[0]!
-  let rejected := toExpr (some false : Option Bool)
-  let accepted := toExpr (some true : Option Bool)
-  if query.sides.size == 1 then return ← Meta.mkEq first rejected
+  if query.sides.size == 1 then return ← Meta.mkEq first (toExpr (some false : Option Bool))
   let second ← observation query.sides[1]!
-  if query.name.endsWith "no_acceptance_regression" then
+  if query.isNoRegression then
     return mkApp (mkConst ``Not)
-      (mkApp2 (mkConst ``And) (← Meta.mkEq first accepted) (← Meta.mkEq second rejected))
-  return mkApp2 (mkConst ``Or) (← Meta.mkEq first rejected) (← Meta.mkEq second accepted)
+      (mkApp2 (mkConst ``Acceptance.Observation.Regression) first second)
+  return mkApp2 (mkConst ``Acceptance.Observation.Preserved) first second
 
 /-- Construct the per-argument property independently of context enumeration. -/
 def queryPredicate (c : Config) (query : Query) (programs : Array Expr) : MetaM Expr := do
@@ -366,24 +412,22 @@ def valueJson : PlutusCore.UPLC.CekValue.CekValue → Json
   | .VCon .Unit => Json.mkObj [("kind", toJson "unit")]
   | value => Json.mkObj [("kind", toJson "other"), ("value", toJson (reprStr value))]
 
+private def outcomeFields (result : Acceptance.Result) (budgeted : Bool)
+    (successFields : List (String × Json)) : List (String × Json) :=
+  match result with
+  | .success value spent => successFields ++ [("result", valueJson value)] ++
+      (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
+        ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else [])
+  | .error => [("kind", toJson "error")]
+  | .budgetExhausted => [("kind", toJson "budget_exhausted")]
+  | .unfinished => [("kind", toJson "unfinished")]
+
 def budgetOutcomeJson (v3 : Bool) (result : Acceptance.Result) (bounded := false) (budgeted := true) : Json :=
-  let fields := match result with
-    | .success value spent => [("result", valueJson value)] ++
-        (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
-          ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else [])
-    | .error => [("kind", toJson "error")]
-    | .budgetExhausted => [("kind", toJson "budget_exhausted")]
-    | .unfinished => [("kind", toJson "unfinished")]
-  Json.mkObj (("accepts", toJson (Acceptance.accepts v3 (Function.observeValidator bounded result))) :: fields)
+  let accepts := Acceptance.accepts v3 (Function.observeValidator bounded result)
+  Json.mkObj (("accepts", toJson accepts) :: outcomeFields result budgeted [])
 
 def functionOutcomeJson (budgeted : Bool) (result : Acceptance.Result) : Json :=
-  match result with
-  | .success value spent => Json.mkObj ([("kind", toJson "success"), ("result", valueJson value)] ++
-      (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
-        ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else []))
-  | .error => Json.mkObj [("kind", toJson "error")]
-  | .budgetExhausted => Json.mkObj [("kind", toJson "budget_exhausted")]
-  | .unfinished => Json.mkObj [("kind", toJson "unfinished")]
+  Json.mkObj (outcomeFields result budgeted [("kind", toJson "success")])
 
 private def scriptArguments (c : Config) (side : Nat) (args : List PlutusCore.UPLC.Term.Term) :
     List PlutusCore.UPLC.Term.Term :=
@@ -430,8 +474,8 @@ private def replayWitnessChecked (c : Config) (oldProgram newProgram : PlutusCor
         let oldAccepts := accepts 0 old
         let newAccepts := (new.map (accepts 1)).getD (some false)
         if acceptanceOnly then oldAccepts == some true
-        else if reverse then newAccepts == some true && oldAccepts == some false
-        else oldAccepts == some true && newAccepts == some false
+        else if reverse then decide (Acceptance.Observation.Regression newAccepts oldAccepts)
+        else decide (Acceptance.Observation.Regression oldAccepts newAccepts)
     if reproduces then
       let outcome := fun side => if c.mode == "function" then functionOutcomeJson c.budget.isSome
         else fun result => budgetOutcomeJson (c.isV3 side) result c.bounded c.budget.isSome
@@ -446,21 +490,19 @@ private def replayWitnessChecked (c : Config) (oldProgram newProgram : PlutusCor
         ("replayed", toJson true)] ++ validity ++
         validatorArgumentFields c oldArgs (newArgs.getD []) newArgs.isSome))
     else return none
-  let replayContext := fun args => do
-    let [.Const (.Data context)] := args | return none
+  let replayContext := fun context => do
     if checksLedger c && !validLedgerContext c context then return none
-    else replay args (PlutusCore.Data.toDetailedJson context)
+    else replay (Queries.contextArgs context) (PlutusCore.Data.toDetailedJson context)
   -- Optimization can reduce a universally false query to False without asking
   -- Z3 for a model. Try zero inputs too, but still require a successful replay.
   if checksLedger c then
     for context in ValidContext.modelContexts c.toLimits model c.minting c.withdrawal ++
         ValidContext.modelContexts c.toLimits [] c.minting c.withdrawal do
-      if let some witness ← replayContext (Queries.contextArgs context) then return witness
+      if let some witness ← replayContext context then return witness
   else if c.inputs == "data" then
     let candidates := (model.filterMap PlutusCore.Smt.Model.dataBinding).map Prod.snd ++ [.I 0]
     for context in candidates do
-      if let some witness ← replayContext (Queries.contextArgs context) then
-        return witness
+      if let some witness ← replayContext context then return witness
   else if c.inputs == "data3" then
     let bindings := model.filterMap PlutusCore.Smt.Model.dataBinding
     let find := fun name => bindings.lookup name
@@ -519,7 +561,7 @@ An unsuccessful search is followed by an exhaustive proof partition. -/
 private def searchDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
     (convert : Option ReplayConverter) (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) : MetaM (Option (Array Blaster.Smt.Result)) := do
-  let plan := queries c
+  let plan := queryPlan c
   let mut tried : Array Json := #[]
   let summary := fun (tried : Array Json) winner => Json.mkObj [
     ("strategy", toJson "equality-guided subset search"),
@@ -542,9 +584,10 @@ private def searchDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC
         redeemer := candidate.redeemer.value "dispatch_redeemer" bindings }
       if replayConfirmed (replayCounterexample probe oldProgram newProgram model reverse convert) then some model else none
     observer.message s!"Starting: {label}: {candidate.describe}"
-    for (query, queryIndex) in plan.zipIdx do
-      unless query.name.endsWith "no_acceptance_regression" do continue
-      let name := label ++ "_" ++ query.name
+    for ((id, declaration), queryIndex) in plan.zipIdx do
+      unless id == .noRegression || id == .reverseNoRegression do continue
+      let query := id.query declaration
+      let name := label ++ "_" ++ id.name
       -- Literal/shape dispatch can already distinguish the scripts on a valid
       -- default context. Z3 is needed only when other fields must be discovered.
       if let some model := replayModel [] (query.sides[0]? == some 1) then
@@ -581,8 +624,9 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
     (convert : Option ReplayConverter) (programs : Array Expr) (discovery : Dispatch.Discovery) (info : Option (IO.Ref Json))
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) :
     MetaM (Array (Option Blaster.Smt.Result) × Option (List String)) := do
-  let plan := queries c
-  let comparisons := plan.zipIdx.filter (fun (query, _) => query.name.endsWith "acceptance_preserved")
+  let plan := queryPlan c
+  let comparisons := plan.zipIdx.filter fun ((id, _), _) =>
+    id == .preserved || id == .reversePreserved
   let mut cached : Array (Option Blaster.Smt.Result) := Array.replicate plan.size none
   let mut oldAcceptanceModel : Option (List String) := none
   let mut allValid := Array.replicate plan.size true
@@ -616,8 +660,9 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
         if replayConfirmed (replayOldAcceptance c oldProgram newProgram model convert) then
           oldAcceptanceModel := some model
     observer.message s!"Starting: {label}: {(candidate.map Dispatch.Case.describe).getD "all inputs not covered by earlier cases"}"
-    for (query, queryIndex) in comparisons do
-      let name := label ++ "_" ++ query.name
+    for ((id, declaration), queryIndex) in comparisons do
+      let query := id.query declaration
+      let name := label ++ "_" ++ id.name
       let goal := do
         let predicate ← queryPredicate c query programs
         Dispatch.partitionProposition discovery.cases index c.toLimits predicate
@@ -636,15 +681,15 @@ private def proveDispatch (c : Config) (oldProgram newProgram : PlutusCore.UPLC.
     tried := tried.push (caseReport outcomes [])
     if let some ref := info then ref.set (summary tried Json.null #[] true)
   let mut proved := #[]
-  for (query, index) in comparisons do
+  for ((id, _), index) in comparisons do
     if allValid[index]! then
       cached := cached.set! index (some .Valid)
-      proved := proved.push query.name
+      proved := proved.push id.name
   let complete := proved.size == comparisons.size
   if let some ref := info then ref.set (summary tried Json.null proved (!complete))
   if complete then observer.message "Dispatch partition proved every preservation direction over the original full domain"
   else observer.message "Dispatch partition proof incomplete; checking remaining queries over the original full domain"
-  if let some oldIndex := plan.findIdx? (·.name == "old_rejected") then
+  if let some oldIndex := queryIndex? plan .oldRejected then
     cached := cached.set! oldIndex (oldAcceptanceModel.map Blaster.Smt.Result.Falsified)
   return (cached, oldAcceptanceModel)
 
@@ -653,7 +698,7 @@ private def synthesizeOldAcceptance (c : Config)
     (diagnostics : Option (IO.Ref (Array (String × Json)))) (observer : Solver.Observer) :
     MetaM (Option (List String)) := do
   let progress := observer.message
-  let query : Query := ⟨"old_rejected", c.rejectionDeclaration, #[0]⟩
+  let query : Query := QueryId.oldRejected.query c.rejectionDeclaration
   progress "Starting: synthesizing an OLD-accepting witness"
   if !c.spending then
     observer.reportPhase "preprocessing" (some "old_acceptance_witness_search")
@@ -710,11 +755,10 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
     throw (IO.userError "The context converter is unavailable.")
   let progress := observer.message
   let programs := #[toExpr oldProgram, toExpr newProgram]
-  let plan := queries c
-  let names := plan.map Query.name
+  let plan := queryPlan c
   let skipRemaining := fun (checked : Nat) (reason : String) => do
-    for pending in plan.toList.drop checked do
-      progress s!"Skipping: {pending.name} ({reason})"
+    for (id, _) in plan.toList.drop checked do
+      progress s!"Skipping: {id.name} ({reason})"
   let action : MetaM (Array Blaster.Smt.Result × Option (List String)) := do
     let (dispatchResults, oldAcceptanceModel) ← if c.splitDispatch && c.mode == "validator" then
         do
@@ -723,29 +767,30 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
             pure (found.map some, none)
           else proveDispatch c oldProgram newProgram convert programs discovery dispatchInfo diagnostics observer
       else pure (#[], none)
-    if plan.zipIdx.any (fun (query, index) => query.sides.size == 2 &&
+    if plan.zipIdx.any (fun ((id, _), index) => id != .oldRejected && id != .newRejected &&
         ((dispatchResults[index]?).getD none matches some (.Falsified _))) then
       if let some ref := checkedResults then ref.set dispatchResults
       return (dispatchResults.map (·.getD .Undetermined), oldAcceptanceModel)
     let mut results := #[]
     let comparisonsProved := fun (checked : Array Blaster.Smt.Result) =>
-      let result := fun name => checked[names.idxOf name]?.getD .Undetermined
-      (result "acceptance_preserved" matches .Valid) &&
-        (!c.equivalence || (result "reverse_acceptance_preserved" matches .Valid))
-    for query in plan do
-      if query.name == "old_rejected" && results.any (fun result => result matches .Falsified _) then
+      let result := queryResult plan checked
+      (result .preserved matches .Valid) &&
+        (!c.equivalence || (result .reversePreserved matches .Valid))
+    for (id, declaration) in plan do
+      let query := id.query declaration
+      if id == .oldRejected && results.any (fun result => result matches .Falsified _) then
         -- A rejection proof cannot repair a disproved implication. Classification
         -- will report a replayed regression or an inconclusive comparison.
         skipRemaining results.size "comparison disproved"
         break
-      if query.name == "old_rejected" && comparisonsProved results then
+      if id == .oldRejected && comparisonsProved results then
         progress "Starting: looking for an OLD-accepting replay"
         let witness := replayOldAcceptance c oldProgram newProgram [] convert
         if replayConfirmed witness then
           progress "Skipping: old_rejected (OLD acceptance confirmed by native replay)"
           if c.equivalence then progress "Skipping: new_rejected (both comparisons proved)"
           break
-      if query.name == "new_rejected" && comparisonsProved results then
+      if id == .newRejected && comparisonsProved results then
         progress "Skipping: new_rejected (both comparisons proved)"
         break
       if let some evidence := queryEvidence c query results then
@@ -758,10 +803,10 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
             progress s!"Using dispatch evidence [{query.name}]"
             pure result
         | none => do
-            progress s!"Starting: {query.description} [{query.name}]"
+            progress s!"Starting: {id.description} [{id.name}]"
             observer.reportPhase "preprocessing" (some query.name)
             let proposition ← queryProposition c query programs
-            Solver.runQuery proposition query.name c.timeout query.wantsCounterexample
+            Solver.runQuery proposition id.name c.timeout (id != .newRejected)
               diagnostics observer c.solverJobs c.solverSeed
       if let some ref := checkedResults then ref.modify (·.push (some primary))
       results := results.push primary
@@ -772,8 +817,9 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
           if replayConfirmed witness then
             skipRemaining results.size "regression confirmed by native replay"
             break
-      if (query.name == "old_rejected" || query.name == "new_rejected") && (primary matches .Valid) then
-        for (previous, i) in (plan.toList.take results.size).zipIdx do
+      if (id == .oldRejected || id == .newRejected) && (primary matches .Valid) then
+        for ((previousId, previousDecl), i) in (plan.toList.take results.size).zipIdx do
+          let previous := previousId.query previousDecl
           if let some evidence := queryEvidence c previous results then
             results := results.set! i .Valid
             if let some ref := checkedResults then ref.modify (fun rows => rows.set! i none)
@@ -782,8 +828,7 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
     -- still try its distinct witness subsets after an unsuccessful query.
     if checksLedger c && comparisonsProved results && oldAcceptanceModel.isNone &&
         (c.spending || c.skipOldRejected) then
-      let oldIndex := names.idxOf "old_rejected"
-      let rejection := results[oldIndex]?.getD .Undetermined
+      let rejection := queryResult plan results .oldRejected
       unless rejection matches .Valid do
         let bindings := match rejection with
           | .Falsified model => model
@@ -791,8 +836,9 @@ def solve (env : Environment) (c : Config) (oldProgram newProgram : PlutusCore.U
         unless replayConfirmed (replayOldAcceptance c oldProgram newProgram bindings convert) do
           if let some model ← synthesizeOldAcceptance c oldProgram newProgram convert programs diagnostics observer then
             -- A replayed witness refutes universal rejection when that query was enabled.
-            if oldIndex < results.size then
-              results := results.set! oldIndex (.Falsified model)
+            if let some oldIndex := queryIndex? plan .oldRejected then
+              if oldIndex < results.size then
+                results := results.set! oldIndex (.Falsified model)
             return (results, some model)
     return (results, oldAcceptanceModel)
   let (result, _) ← action.run' |>.toIO
@@ -813,7 +859,7 @@ def classifyFunction (c : Config) (results : Array Blaster.Smt.Result)
   let details := [("mode", toJson "function"), ("function_check", toJson (if c.bounded then if c.equivalence then "bounded_equivalence" else "bounded_preservation" else "strict")),
     ("check", toJson (if c.bounded then if c.equivalence then "bounded constant-or-none observation equality" else "OLD constant observations preserved by NEW within supplied limits" else "function outcome and returned-value equality")),
     ("input_domain", toJson (inputDomain c)),
-    ("budget", c.budget.map (fun (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]) |>.getD Json.null)] ++ c.languageFields ++ c.stepLimitFields
+    ("budget", c.budgetJson)] ++ c.languageFields ++ c.stepLimitFields
   if oldProgram = newProgram then
     return report equivalent "The decoded UPLC programs are identical; their behavior is identical for every input."
       (details ++ [("queries", Json.mkObj [("program_identity", toJson "valid"),
@@ -848,8 +894,9 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
   if c.newContext.isSome && convert.isNone then
     return report "error" "The context converter is unavailable."
   if c.mode == "function" then return classifyFunction c results oldProgram newProgram
-  let names := queryNames c
-  let result := fun name => results[names.idxOf name]?.getD .Undetermined
+  let plan := queryPlan c
+  let names := plan.map (·.1.name)
+  let result := queryResult plan results
   let mut ledgerFields := []
   if checksLedger c then
     let domainIssue := fun state message => report "inconclusive" message
@@ -865,10 +912,10 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
             else "ledger-valid structured spending contexts")),
           ("domain_witness", PlutusCore.Data.toDetailedJson raw), ("ledger_validity", auditLedgerContext c raw)]
       | _ => return domainIssue "unestablished" "Could not construct a ledger-valid context witnessing the selected domain; no preservation claim is made."
-  let preserved := result "acceptance_preserved"
-  let reversePreserved := result "reverse_acceptance_preserved"
-  let candidates := [(false, result "no_acceptance_regression"), (false, preserved)] ++
-    (if c.equivalence then [(true, result "reverse_no_acceptance_regression"), (true, reversePreserved)]
+  let preserved := result .preserved
+  let reversePreserved := result .reversePreserved
+  let candidates := [(false, result .noRegression), (false, preserved)] ++
+    (if c.equivalence then [(true, result .reverseNoRegression), (true, reversePreserved)]
      else [])
   let mut regression : Option Json := none
   let mut diagnostic : Option Json := none
@@ -899,13 +946,11 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
   let mut acceptanceFields := []
   let (cpu, memory) := c.budget.getD (0, 0)
   if complete && regression.isNone && diagnostic.isNone then
-    match result "old_rejected" with
+    match result .oldRejected with
     | .Valid =>
       verdict := "vacuously_" ++ successVerdict
       explanation := s!"OLD accepts no input in the declared domain {scope}; preservation is vacuous."
-      let variant : PlutusCore.Default.BuiltinSemanticsVariant := if c.isV3 0 then
-        .defaultFunSemanticsVariantE else .defaultFunSemanticsVariantD
-      let costs := PlutusCore.UPLC.CekMachine.semVarToCosts variant
+      let costs := PlutusCore.UPLC.CekMachine.semVarToCosts (Acceptance.semanticsVariant (c.isV3 0))
       let startup := costs.startupCost
       let budget : PlutusCore.UPLC.ExBudget.ExBudget := ⟨⟨cpu⟩, ⟨memory⟩⟩
       let belowStartup := c.budget.isSome && !budget.canAfford startup
@@ -944,7 +989,7 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
     ("mode", toJson "validator"),
     ("purpose", toJson c.purpose),
     ("check", toJson (if c.equivalence then "acceptance preservation in both directions" else "old acceptance implies new acceptance")),
-    ("budget", c.budget.map (fun (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]) |>.getD Json.null)] ++
+    ("budget", c.budgetJson)] ++
     c.languageFields ++ c.stepLimitFields ++
     [("context_limits", Json.mkObj [
       ("inputs_min", toJson (0 : Nat)), ("inputs_max", toJson c.maxInputs),
@@ -962,18 +1007,28 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
   let counterexample := match regression with
     | some witness => [("counterexample", witness)]
     | none => diagnostic.toList.map fun witness => ("diagnostic_counterexample", witness)
-  let derivations := (queries c).toList.filterMap fun query =>
-    (queryEvidence c query results).map fun evidence => (query.name, toJson evidence)
+  let derivations := plan.toList.filterMap fun (id, declaration) =>
+    (queryEvidence c (id.query declaration) results).map fun evidence => (id.name, toJson evidence)
   let provenance := if derivations.isEmpty then [] else [("derived_queries", Json.mkObj derivations)]
   return report verdict explanation ([("input_domain", toJson (inputDomain c))] ++ details ++ ledgerFields ++ acceptanceFields ++ [
     ("queries", Json.mkObj (names.toList.zip (results.toList.map (toJson ∘ status)))),
     ("verification", toJson "Blaster SMT result; no reconstructed Lean proof term")] ++ provenance ++ counterexample)
 
+private partial def closedTerm (depth : Nat) : PlutusCore.UPLC.Term.Term → Bool
+  | .Var index => index < depth
+  | .Lam body => closedTerm (depth + 1) body
+  | .Delay body | .Force body => closedTerm depth body
+  | .Apply fn arg => closedTerm depth fn && closedTerm depth arg
+  | .Constr _ fields => fields.all (closedTerm depth)
+  | .Case scrutinee branches => closedTerm depth scrutinee && branches.all (closedTerm depth)
+  | .Const _ | .Builtin _ | .Error => true
+
 /-- The bundled D/E cost models target Van Rossem (protocol version 11).
-    Both V2 and V3 support UPLC 1.0.0 and 1.1.0 in that era. -/
-private def validateProgramVersion (side language : String) :
+    Both V2 and V3 support closed UPLC 1.0.0 and 1.1.0 programs in that era. -/
+private def validateValidatorProgram (side language : String) :
     PlutusCore.UPLC.Term.Program → Except String Unit
-  | .Program (.Version 1 0 0) _ | .Program (.Version 1 1 0) _ => .ok ()
+  | .Program (.Version 1 0 0) body | .Program (.Version 1 1 0) body => do
+    unless closedTerm 0 body do throw s!"{side} contains a free variable in its UPLC term."
   | .Program (.Version major minor patch) _ =>
     .error s!"{side} uses UPLC {major}.{minor}.{patch}, which is unsupported for {language} at protocol version 11. Expected UPLC 1.0.0 or 1.1.0."
 
@@ -1093,9 +1148,9 @@ def check (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
     (observer : Solver.Observer := {})
     (inspectQueries : Environment → Array (Option Blaster.Smt.Result) → IO Unit := fun _ _ => pure ()) : IO Json := do
   IO.ofExcept c.validate
-  if c.versionedArguments then
-    IO.ofExcept (validateProgramVersion "OLD" (c.languageFor 0) oldProgram)
-    IO.ofExcept (validateProgramVersion "NEW" (c.languageFor 1) newProgram)
+  if checksLedger c then
+    IO.ofExcept (validateValidatorProgram "OLD" (c.languageFor 0) oldProgram)
+    IO.ofExcept (validateValidatorProgram "NEW" (c.languageFor 1) newProgram)
   let progress := observer.message
   observer.reportPhase "preprocessing"
   if c.mode == "function" && decide (oldProgram = newProgram) then

@@ -25,9 +25,8 @@ def execute (program : Program) (args : List Term) (cpu memory : Nat)
     (v3 budgeted : Bool) (steps : Nat) : Result :=
   if budgeted then Acceptance.execute program args cpu memory v3 steps
   else
-    let variant := if v3 then .defaultFunSemanticsVariantE else .defaultFunSemanticsVariantD
     match program with
-    | .Program _ body => run variant (initialState (applyParams body args)) steps
+    | .Program _ body => run (Acceptance.semanticsVariant v3) (initialState (applyParams body args)) steps
 
 /-- Bounded acceptance observes unfinished execution as nonacceptance within
     the declared limit. Strict acceptance retains the unknown result. -/

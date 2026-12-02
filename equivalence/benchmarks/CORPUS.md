@@ -10,14 +10,14 @@ Use the Lean and Z3 prerequisites described in the repository README. On Linux
 or macOS, run from the repository root:
 
 ```sh
-lake build equivalence_benchmark_worker
 python3 -m unittest discover -s equivalence/benchmarks -p test_corpus.py
 python3 equivalence/benchmarks/corpus.py \
   --output equivalence/benchmarks/local-runs/corpus-baseline
 ```
 
-The output directory must be new. `local-runs/` is ignored; do not commit routine
-raw outputs or saved executable binaries.
+The runner builds and uses `equivalence_benchmark_worker` from its checkout.
+The output directory must be new. Store routine raw outputs in the ignored
+`local-runs/` directory.
 
 ## Workload and limits
 
@@ -49,7 +49,7 @@ python3 equivalence/benchmarks/corpus.py \
   --case htlc--Plinth_1.65.0.0_Unisay
 ```
 
-`--case` is repeatable. `--binary PATH` selects a saved native benchmark worker.
+`--case` is repeatable.
 Use `--wall-timeout inf` to disable the per-case wall deadline. The solver
 timeout still applies, and provenance records the wall deadline as `"inf"`.
 The files in `equivalence/examples` are the input corpus; no external UPLC-CAPE
@@ -57,8 +57,10 @@ checkout or historical benchmark scripts are required.
 
 ## Reproducible comparisons
 
-Each run writes `corpus.json` with aliases, pairing and binary hashes. Reuse that
-manifest to freeze the workload and reject changed fixture bytes:
+Each run writes `corpus.json` with aliases, pairing and binary hashes. Save the
+baseline results before switching revisions. To rerun both revisions, keep them
+in separate worktrees and run each worktree’s copy of `corpus.py`. Reuse the
+baseline manifest to freeze the workload and reject changed fixture bytes:
 
 ```sh
 python3 equivalence/benchmarks/corpus.py \

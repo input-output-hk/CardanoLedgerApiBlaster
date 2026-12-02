@@ -107,18 +107,22 @@ def earlierRedeemerStem (index : Nat) : String := s!"earlierRedeemer{index}"
 def earlierRedeemerEntry (txId : ByteString) (index : Int) (value : Data) : Data × Data :=
   Context.spendingRedeemerEntry (Context.outputReference txId index) value
 
+private def txInfo (unused : Context.RawUnusedTxInfo) (inputs : List Input)
+    (outputs : List Output) (signers : List Data) (range : Data) : Data :=
+  context_tx_info% unused (inputs.map Input.toData) (.List (outputs.map Output.toData)) signers range
+
+private def spendingContext (f : Fields) (inputs : List Input)
+    (outputs : List Output) (signers : List Data) : Data :=
+  Context.spendingContext (txInfo f.unused inputs outputs signers f.validRange)
+    f.redeemer (Context.outputReference f.scriptTxId f.scriptIndex) f.datum
+
 def args (f : Fields) (inputs : List Input) (outputs : List Output) (signers : List Data) : List Term :=
-  let tx := context_tx_info% f.unused (inputs.map Input.toData)
-    (.List (outputs.map Output.toData)) signers f.validRange
-  Queries.contextArgs (Context.spendingContext tx f.redeemer
-    (Context.outputReference f.scriptTxId f.scriptIndex) f.datum)
+  Queries.contextArgs (spendingContext f inputs outputs signers)
 
 def mintContext (f : Fields) (inputs : List Input) (outputs : List Output) (signers : List Data)
     (currencySymbol token : ByteString) (quantity : Int) : Data :=
   let unused := { f.unused with mint := Context.mintValue currencySymbol token quantity }
-  let tx := context_tx_info% unused (inputs.map Input.toData)
-    (.List (outputs.map Output.toData)) signers f.validRange
-  Context.mintingContext tx f.redeemer currencySymbol
+  Context.mintingContext (txInfo unused inputs outputs signers f.validRange) f.redeemer currencySymbol
 
 def mintArgs (f : Fields) (inputs : List Input) (outputs : List Output) (signers : List Data)
     (currencySymbol token : ByteString) (quantity : Int) : List Term :=
@@ -128,9 +132,7 @@ def withdrawalContext (f : Fields) (inputs : List Input) (outputs : List Output)
     (signers : List Data) (hash : ByteString) (amount : Int) : Data :=
   let credential := Data.Constr 1 [.B hash]
   let unused := { f.unused with withdrawals := .Map [(credential, .I amount)] }
-  let tx := context_tx_info% unused (inputs.map Input.toData)
-    (.List (outputs.map Output.toData)) signers f.validRange
-  Context.withdrawalContext tx f.redeemer credential
+  Context.withdrawalContext (txInfo unused inputs outputs signers f.validRange) f.redeemer credential
 
 def withdrawalArgs (f : Fields) (inputs : List Input) (outputs : List Output)
     (signers : List Data) (hash : ByteString) (amount : Int) : List Term :=
@@ -144,10 +146,8 @@ private def argsWithEarlierRedeemers (base : List Term) (earlier : List (Data ×
 def context (f : Fields := {}) (inputs : List Input := [{}])
     (outputs : List Output := [{}]) (signers : List Data := [])
     (earlierRedeemers : List (Data × Data) := []) : Data :=
-  match args f inputs outputs signers with
-  | [.Const (.Data raw)] =>
-    if earlierRedeemers.isEmpty then raw else Context.prependEarlierRedeemers raw earlierRedeemers
-  | _ => .I 0
+  let raw := spendingContext f inputs outputs signers
+  if earlierRedeemers.isEmpty then raw else Context.prependEarlierRedeemers raw earlierRedeemers
 
 def unpackWithEarlierRedeemers (limits : Limits) (raw : Data) :
     Option ((Fields × List Input × List Output × List Data) × List (Data × Data)) := do

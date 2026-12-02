@@ -79,13 +79,15 @@ def spendingRejected (args : List Term) (program : Program) (cpu memory : Nat) (
 
 def spendingAcceptancePreserved (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  spendingAcceptance args old cpu memory oldV3 bounded budgeted steps = some false ∨
-    spendingAcceptance args new cpu memory newV3 bounded budgeted steps = some true
+  Acceptance.Observation.Preserved
+    (spendingAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (spendingAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def spendingNoAcceptanceRegression (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  ¬ (spendingAcceptance args old cpu memory oldV3 bounded budgeted steps = some true ∧
-    spendingAcceptance args new cpu memory newV3 bounded budgeted steps = some false)
+  ¬ Acceptance.Observation.Regression
+    (spendingAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (spendingAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def mintingAcceptance (args : List Term) (program : Program) (cpu memory : Nat) (v3 bounded budgeted : Bool)
     (steps : Nat) : Option Bool :=
@@ -98,13 +100,15 @@ def mintingRejected (args : List Term) (program : Program) (cpu memory : Nat) (v
 
 def mintingAcceptancePreserved (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  mintingAcceptance args old cpu memory oldV3 bounded budgeted steps = some false ∨
-    mintingAcceptance args new cpu memory newV3 bounded budgeted steps = some true
+  Acceptance.Observation.Preserved
+    (mintingAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (mintingAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def mintingNoAcceptanceRegression (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  ¬ (mintingAcceptance args old cpu memory oldV3 bounded budgeted steps = some true ∧
-    mintingAcceptance args new cpu memory newV3 bounded budgeted steps = some false)
+  ¬ Acceptance.Observation.Regression
+    (mintingAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (mintingAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def withdrawalAcceptance (args : List Term) (program : Program) (cpu memory : Nat) (v3 bounded budgeted : Bool)
     (steps : Nat) : Option Bool :=
@@ -117,13 +121,15 @@ def withdrawalRejected (args : List Term) (program : Program) (cpu memory : Nat)
 
 def withdrawalAcceptancePreserved (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  withdrawalAcceptance args old cpu memory oldV3 bounded budgeted steps = some false ∨
-    withdrawalAcceptance args new cpu memory newV3 bounded budgeted steps = some true
+  Acceptance.Observation.Preserved
+    (withdrawalAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (withdrawalAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def withdrawalNoAcceptanceRegression (args : List Term) (old new : Program) (cpu memory : Nat)
     (oldV3 newV3 bounded budgeted : Bool) (steps : Nat) : Prop :=
-  ¬ (withdrawalAcceptance args old cpu memory oldV3 bounded budgeted steps = some true ∧
-    withdrawalAcceptance args new cpu memory newV3 bounded budgeted steps = some false)
+  ¬ Acceptance.Observation.Regression
+    (withdrawalAcceptance args old cpu memory oldV3 bounded budgeted steps)
+    (withdrawalAcceptance args new cpu memory newV3 bounded budgeted steps)
 
 def args (n : Integer) : List Term := [.Const (.Integer n)]
 

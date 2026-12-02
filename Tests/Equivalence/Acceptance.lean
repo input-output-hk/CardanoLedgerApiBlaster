@@ -8,6 +8,22 @@ open Support
 
 def unitProgram : Program := .Program (.Version 1 1 0) (.Const .Unit)
 
+#eval show IO Unit from do
+  let cases : List (Option Bool × Option Bool × Bool × Bool) := [
+    (some true, some true, true, false),
+    (some true, some false, false, true),
+    (some true, none, false, false),
+    (some false, some true, true, false),
+    (some false, some false, true, false),
+    (some false, none, true, false),
+    (none, some true, true, false),
+    (none, some false, false, false),
+    (none, none, false, false)]
+  for (old, new, preserved, regression) in cases do
+    unless decide (Observation.Preserved old new) == preserved &&
+        decide (Observation.Regression old new) == regression do
+      throw (IO.userError s!"Unexpected comparison for OLD {repr old} and NEW {repr new}")
+
 -- These real scripts must reject before symbolic recursion expands.
 #eval show IO Unit from do
   let report ← compareFixtures { acceptanceConfig with
@@ -107,12 +123,15 @@ def checkDeferred (program : Program) (args : List Term) (cpu memory : Nat)
             (1000000, 10000), (20000000, 100000)] do
           for guard in [0, 5, 30, 1000] do
             checkDeferred program [.Const (.Integer n)] cpu memory v3 guard
-example : ¬ Preserved true .unfinished .error := by simp [Preserved, accepts]
-example : ¬ Regression true .unfinished .error := by simp [Regression, accepts]
-example : ¬ Preserved true (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) .unfinished := by simp [Preserved, accepts]
-example : ¬ Regression true (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) .unfinished := by simp [Regression, accepts]
-example : Preserved true .error .unfinished := by simp [Preserved, accepts]
-example : Preserved true .unfinished (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) := by simp [Preserved, accepts]
+example : ¬ Preserved true .unfinished .error := by simp [Preserved, Observation.Preserved, accepts]
+example : ¬ Regression true .unfinished .error := by simp [Regression, Observation.Regression, accepts]
+example : ¬ Preserved true (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) .unfinished := by
+  simp [Preserved, Observation.Preserved, accepts]
+example : ¬ Regression true (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) .unfinished := by
+  simp [Regression, Observation.Regression, accepts]
+example : Preserved true .error .unfinished := by simp [Preserved, Observation.Preserved, accepts]
+example : Preserved true .unfinished (.success (.VCon .Unit) ⟨⟨0⟩, ⟨0⟩⟩) := by
+  simp [Preserved, Observation.Preserved, accepts]
 
 -- Both directions must be established before reporting equivalence.
 #eval show IO Unit from do

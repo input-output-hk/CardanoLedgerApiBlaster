@@ -102,11 +102,13 @@ class CorpusTests(unittest.TestCase):
             worker = self.fake_worker(root,
                 f"verdict = 'error' if request['left'] == {cases[0]['script']!r} else 'bounded_preserved'\n"
                 "print(json.dumps({'verdict': verdict}))\n")
-            args = ["corpus.py", "--output", str(output), "--binary", str(worker)]
+            args = ["corpus.py", "--output", str(output)]
             with patch.object(sys, "argv", args), patch.object(corpus, "inventory", return_value={"cases": cases}), \
+                    patch.object(corpus, "WORKER", worker), patch.object(corpus.subprocess, "run") as build, \
                     patch.object(corpus.subprocess, "check_output", return_value="revision\n"), \
                     patch.object(corpus.platform, "platform", return_value="test-platform"):
                 status = corpus.main()
+            build.assert_called_once_with(["lake", "build", worker.name], cwd=corpus.ROOT, check=True)
             rows = json.loads((output / "results.json").read_text())
             self.assertEqual([r["report"]["verdict"] for r in rows], ["error", "bounded_preserved"])
             self.assertEqual(rows[0]["exit_code"], 0)

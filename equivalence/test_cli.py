@@ -1283,6 +1283,46 @@ class CheckerProcess(unittest.TestCase):
                              "--emit-assurance cannot be combined with --map-context-new")
             self.assertFalse(evidence.exists())
 
+    def test_default_validator_rejects_unsupported_uplc_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            valid = Path(directory) / "valid.uplc"
+            unsupported = Path(directory) / "unsupported.uplc"
+            valid.write_text("(program 1.1.0 (lam c (con unit ())))")
+            unsupported.write_text("(program 2.0.0 (lam c (con unit ())))")
+            for old, new, side in ((unsupported, valid, "OLD"), (valid, unsupported, "NEW")):
+                with self.subTest(side=side):
+                    result = subprocess.run(
+                        [str(CLI), str(old), str(new), "--bounded", "--json"],
+                        cwd=ROOT, capture_output=True, text=True, timeout=30)
+                    report = json.loads(result.stdout)
+                    self.assertEqual((result.returncode, report["verdict"]), (3, "error"), report)
+                    self.assertIn(f"{side} uses UPLC 2.0.0, which is unsupported for PlutusV3",
+                                  report["explanation"])
+
+    def test_validator_rejects_free_variables_inside_returned_closures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            closed = Path(directory) / "closed.hex"
+            open_term = Path(directory) / "open.hex"
+            # UPLC 1.0.0, four lambdas, then a one-based Flat de Bruijn index.
+            closed.write_text("01000022220041")
+            open_term.write_text("01000022220051")
+            flags = ["--format", "flat_hex", "--language", "PlutusV2", "--bounded",
+                     "--max-inputs", "1", "--max-outputs", "0", "--max-signers", "0", "--json"]
+            for old, new, side in ((open_term, closed, "OLD"), (closed, open_term, "NEW")):
+                with self.subTest(side=side):
+                    result = subprocess.run(
+                        [str(CLI), str(old), str(new), *flags],
+                        cwd=ROOT, capture_output=True, text=True, timeout=30)
+                    report = json.loads(result.stdout)
+                    self.assertEqual((result.returncode, report["verdict"]), (3, "error"), report)
+                    self.assertEqual(report["explanation"], f"{side} contains a free variable in its UPLC term.")
+
+            result = subprocess.run(
+                [str(CLI), str(closed), str(closed), *flags],
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual((result.returncode, json.loads(result.stdout)["verdict"]),
+                             (0, "bounded_preserved"), result.stdout + result.stderr)
+
     def test_invalid_arguments_are_tool_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             old_path, new_path = Path(directory) / "old.uplc", Path(directory) / "new.uplc"
@@ -1375,6 +1415,7 @@ class CheckerProcess(unittest.TestCase):
             with subprocess.Popen(
                 [str(CLI), "--inputs", "valid-context", str(blocked), str(blocked), "--format", "textual",
                  "--budget", "1000000", "10000", "--wall-timeout", "5", "--json"],
+                env={**os.environ, "LEAN_NUM_THREADS": "1"},
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stderr, selectors.EVENT_READ)

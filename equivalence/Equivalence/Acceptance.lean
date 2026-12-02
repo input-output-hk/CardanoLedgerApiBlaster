@@ -21,15 +21,18 @@ inductive Result where
   | unfinished
 deriving Repr
 
-/-- Machine charges have already been paid. Check the recorded builtin charges
-    against the remaining budget and retain the analysis-limit distinction. -/
-def finish (variant : BuiltinSemanticsVariant) (state : State)
-    (remaining initial : ExBudget) (calls : List (BuiltinFun × List CekValue)) : Result :=
-  match EvaluationResult.ofCostedRun remaining (state, builtinCallsCost variant calls) with
+private def costedResult (remaining initial : ExBudget) : EvaluationResult → Result
   | .Success value spent => .success value (initial - (remaining - spent))
   | .EvaluationError => .error
   | .BudgetExhausted _ => .budgetExhausted
   | .StepLimitReached _ => .unfinished
+
+/-- Machine charges have already been paid. Check the recorded builtin charges
+    against the remaining budget and retain the analysis-limit distinction. -/
+def finish (variant : BuiltinSemanticsVariant) (state : State)
+    (remaining initial : ExBudget) (calls : List (BuiltinFun × List CekValue)) : Result :=
+  costedResult remaining initial
+    (EvaluationResult.ofCostedRun remaining (state, builtinCallsCost variant calls))
 
 /-- Check fixed machine charges early, without introducing a symbolic budget
     branch on each input-dependent builtin cost. Builtins are costed at the end. -/
@@ -49,11 +52,8 @@ def runWithMachineBudget (variant : BuiltinSemanticsVariant) (state : State)
 
 def runDeferred (variant : BuiltinSemanticsVariant) (state : State)
     (remaining initial : ExBudget) (guard : Nat) : Result :=
-  match EvaluationResult.ofCostedRun remaining (runStepsWithCost variant state guard) with
-  | .Success value spent => .success value (initial - (remaining - spent))
-  | .EvaluationError => .error
-  | .BudgetExhausted _ => .budgetExhausted
-  | .StepLimitReached _ => .unfinished
+  costedResult remaining initial
+    (EvaluationResult.ofCostedRun remaining (runStepsWithCost variant state guard))
 
 /-- A componentwise upper bound on machine charges within the analysis guard.
     Return, halt and error transitions cost zero. -/
@@ -75,11 +75,13 @@ def run (variant : BuiltinSemanticsVariant) (state : State)
     runDeferred variant state remaining initial guard
   else runWithMachineBudget variant state remaining initial guard []
 
-/-- Bundled post-Conway costs: V3 uses E, V1/V2 use D. These are not cost
-    coefficients loaded from network protocol parameters. -/
+/-- Bundled post-Conway semantics and costs use E for V3 and D for V1/V2. -/
+def semanticsVariant (v3 : Bool) : BuiltinSemanticsVariant :=
+  if v3 then .defaultFunSemanticsVariantE else .defaultFunSemanticsVariantD
+
 def execute (program : Program) (args : List Term) (cpu memory : Nat)
     (v3 : Bool) (guard : Nat := 100000) : Result :=
-  let variant := if v3 then .defaultFunSemanticsVariantE else .defaultFunSemanticsVariantD
+  let variant := semanticsVariant v3
   let budget : ExBudget := ⟨⟨cpu⟩, ⟨memory⟩⟩
   let costs := semVarToCosts variant
   let startup := costs.startupCost
@@ -97,13 +99,24 @@ def accepts (v3 : Bool) : Result → Option Bool
   | .error | .budgetExhausted => some false
   | .unfinished => none
 
-/-- Sufficient even if one execution is unfinished: an old rejection or a new
-    acceptance settles the implication. Unknown old execution is not vacuous. -/
+namespace Observation
+
+/-- A definite OLD rejection or NEW acceptance settles preservation even when
+    the other observation is unknown. -/
+abbrev Preserved (old new : Option Bool) : Prop :=
+  old = some false ∨ new = some true
+
+/-- A regression requires a definite OLD acceptance and NEW rejection. -/
+abbrev Regression (old new : Option Bool) : Prop :=
+  old = some true ∧ new = some false
+
+end Observation
+
 def Preserved (v3 : Bool) (old new : Result) : Prop :=
-  accepts v3 old = some false ∨ accepts v3 new = some true
+  Observation.Preserved (accepts v3 old) (accepts v3 new)
 
 def Regression (v3 : Bool) (old new : Result) : Prop :=
-  accepts v3 old = some true ∧ accepts v3 new = some false
+  Observation.Regression (accepts v3 old) (accepts v3 new)
 
 theorem preserved_of_rejected (v3 : Bool) (old new : Result)
     (rejected : accepts v3 old = some false) : Preserved v3 old new :=
@@ -117,7 +130,7 @@ theorem no_regression_of_rejected (v3 : Bool) (old new : Result)
   contradiction
 
 def preserved (v3 : Bool) (old new : Result) : Bool :=
-  accepts v3 old == some false || accepts v3 new == some true
+  decide (Observation.Preserved (accepts v3 old) (accepts v3 new))
 
 theorem no_regression_of_preserved (v3 : Bool) (old new : Result)
     (preserved : Preserved v3 old new) : ¬ Regression v3 old new := by
@@ -129,6 +142,6 @@ theorem no_regression_of_preserved (v3 : Bool) (old new : Result)
     contradiction
 
 def regression (v3 : Bool) (old new : Result) : Bool :=
-  accepts v3 old == some true && accepts v3 new == some false
+  decide (Observation.Regression (accepts v3 old) (accepts v3 new))
 
 end Equivalence.Acceptance
