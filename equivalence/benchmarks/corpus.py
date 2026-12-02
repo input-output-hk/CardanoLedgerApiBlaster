@@ -15,6 +15,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKER = ROOT / ".lake/build/bin/equivalence_benchmark_worker"
 VALIDATORS = {"htlc", "linear_vesting", "two_party_escrow", "two_party_escrow_old"}
 
 
@@ -163,7 +164,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--binary", type=Path, default=ROOT / ".lake/build/bin/equivalence_benchmark_worker")
     parser.add_argument("--wall-timeout", type=float, default=5)
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--solver-timeout", type=int, default=1)
@@ -182,10 +182,12 @@ def main():
         for path, key in [(case["script"], "binary_sha256"), (case["partner"], "partner_binary_sha256")]:
             if hashlib.sha256(bytes.fromhex((ROOT / path).read_text().strip())).hexdigest() != case[key]:
                 parser.error(f"Fixture changed: {path}")
+    subprocess.run(["lake", "build", WORKER.name], cwd=ROOT, check=True)
+    binary = WORKER.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "corpus.json").write_text(json.dumps(corpus, indent=2) + "\n")
-    receipt = {"started_utc": datetime.now(timezone.utc).isoformat(), "binary": str(args.binary.resolve()),
-               "binary_sha256": sha(args.binary), "runner_sha256": sha(Path(__file__)),
+    receipt = {"started_utc": datetime.now(timezone.utc).isoformat(), "binary": str(binary),
+               "binary_sha256": sha(binary), "runner_sha256": sha(Path(__file__)),
                "worker_source_sha256": sha(Path(__file__).with_name("CorpusWorker.lean")),
                "git_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                "dependencies": {name: {"revision": subprocess.check_output(["git", "-C", str(ROOT / '.lake/packages' / name), "rev-parse", "HEAD"], text=True).strip(),
@@ -198,7 +200,7 @@ def main():
     (args.output / "provenance.json").write_text(json.dumps(receipt, indent=2) + "\n")
     results = []
     for i, case in enumerate(cases):
-        result = measure(args.binary.resolve(), case, args.output / case["id"], args.wall_timeout, args.steps, args.solver_timeout)
+        result = measure(binary, case, args.output / case["id"], args.wall_timeout, args.steps, args.solver_timeout)
         results.append(result)
         (args.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
         (args.output / "groups.json").write_text(json.dumps(grouped(results), indent=2) + "\n")

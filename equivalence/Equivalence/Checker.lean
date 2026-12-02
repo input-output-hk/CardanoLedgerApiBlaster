@@ -84,6 +84,11 @@ def Config.languageFields (c : Config) : List (String × Json) :=
     [("language_old", toJson (c.languageFor 0)), ("language_new", toJson (c.languageFor 1))]
   else [("language", toJson (c.languageFor 0))]
 
+def Config.budgetJson (c : Config) : Json :=
+  match c.budget with
+  | some (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]
+  | none => .null
+
 /-- Steps restrict execution in bounded mode; otherwise they only guard analysis. -/
 def Config.stepLimitFields (c : Config) : List (String × Json) := [
   ("solver_seed", toJson (c.solverSeed.getD 0)), ("solver_workers", toJson c.solverJobs),
@@ -220,18 +225,12 @@ def queries (c : Config) : Array Query :=
       else if c.usesV2 then
         (``Queries.spendingNoAcceptanceRegression, ``Queries.spendingAcceptancePreserved)
       else (``Queries.noAcceptanceRegression, ``Queries.acceptancePreserved)
-    let forward : Array Query := #[
-      ⟨"acceptance_preserved", preserved, #[0, 1]⟩,
-      ⟨"no_acceptance_regression", noRegression, #[0, 1]⟩]
-    let rejected := fun (name : String) (side : Nat) =>
-      #[Query.mk name c.rejectionDeclaration #[side]]
-    let comparisons := if c.equivalence then #[
-      ⟨"acceptance_preserved", preserved, #[0, 1]⟩,
-      ⟨"reverse_acceptance_preserved", preserved, #[1, 0]⟩,
-      ⟨"no_acceptance_regression", noRegression, #[0, 1]⟩,
-      ⟨"reverse_no_acceptance_regression", noRegression, #[1, 0]⟩]
-      else forward
-    comparisons ++ (if c.skipOldRejected then #[] else rejected "old_rejected" 0) ++
+    let comparison (name : String) (declaration : Name) : Array Query :=
+      let forward := #[Query.mk name declaration #[0, 1]]
+      if c.equivalence then forward.push ⟨"reverse_" ++ name, declaration, #[1, 0]⟩ else forward
+    let rejected (name : String) (side : Nat) := #[Query.mk name c.rejectionDeclaration #[side]]
+    comparison "acceptance_preserved" preserved ++ comparison "no_acceptance_regression" noRegression ++
+      (if c.skipOldRejected then #[] else rejected "old_rejected" 0) ++
       (if c.equivalence then rejected "new_rejected" 1 else #[])
 
 def queryNames (c : Config) : Array String := (queries c).map Query.name
@@ -366,24 +365,22 @@ def valueJson : PlutusCore.UPLC.CekValue.CekValue → Json
   | .VCon .Unit => Json.mkObj [("kind", toJson "unit")]
   | value => Json.mkObj [("kind", toJson "other"), ("value", toJson (reprStr value))]
 
+private def outcomeFields (result : Acceptance.Result) (budgeted : Bool)
+    (successFields : List (String × Json)) : List (String × Json) :=
+  match result with
+  | .success value spent => successFields ++ [("result", valueJson value)] ++
+      (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
+        ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else [])
+  | .error => [("kind", toJson "error")]
+  | .budgetExhausted => [("kind", toJson "budget_exhausted")]
+  | .unfinished => [("kind", toJson "unfinished")]
+
 def budgetOutcomeJson (v3 : Bool) (result : Acceptance.Result) (bounded := false) (budgeted := true) : Json :=
-  let fields := match result with
-    | .success value spent => [("result", valueJson value)] ++
-        (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
-          ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else [])
-    | .error => [("kind", toJson "error")]
-    | .budgetExhausted => [("kind", toJson "budget_exhausted")]
-    | .unfinished => [("kind", toJson "unfinished")]
-  Json.mkObj (("accepts", toJson (Acceptance.accepts v3 (Function.observeValidator bounded result))) :: fields)
+  let accepts := Acceptance.accepts v3 (Function.observeValidator bounded result)
+  Json.mkObj (("accepts", toJson accepts) :: outcomeFields result budgeted [])
 
 def functionOutcomeJson (budgeted : Bool) (result : Acceptance.Result) : Json :=
-  match result with
-  | .success value spent => Json.mkObj ([("kind", toJson "success"), ("result", valueJson value)] ++
-      (if budgeted then [("spent_cpu", toJson spent.exBudgetCPU.unExCPU),
-        ("spent_memory", toJson spent.exBudgetMemory.unExMemory)] else []))
-  | .error => Json.mkObj [("kind", toJson "error")]
-  | .budgetExhausted => Json.mkObj [("kind", toJson "budget_exhausted")]
-  | .unfinished => Json.mkObj [("kind", toJson "unfinished")]
+  Json.mkObj (outcomeFields result budgeted [("kind", toJson "success")])
 
 private def scriptArguments (c : Config) (side : Nat) (args : List PlutusCore.UPLC.Term.Term) :
     List PlutusCore.UPLC.Term.Term :=
@@ -446,21 +443,19 @@ private def replayWitnessChecked (c : Config) (oldProgram newProgram : PlutusCor
         ("replayed", toJson true)] ++ validity ++
         validatorArgumentFields c oldArgs (newArgs.getD []) newArgs.isSome))
     else return none
-  let replayContext := fun args => do
-    let [.Const (.Data context)] := args | return none
+  let replayContext := fun context => do
     if checksLedger c && !validLedgerContext c context then return none
-    else replay args (PlutusCore.Data.toDetailedJson context)
+    else replay (Queries.contextArgs context) (PlutusCore.Data.toDetailedJson context)
   -- Optimization can reduce a universally false query to False without asking
   -- Z3 for a model. Try zero inputs too, but still require a successful replay.
   if checksLedger c then
     for context in ValidContext.modelContexts c.toLimits model c.minting c.withdrawal ++
         ValidContext.modelContexts c.toLimits [] c.minting c.withdrawal do
-      if let some witness ← replayContext (Queries.contextArgs context) then return witness
+      if let some witness ← replayContext context then return witness
   else if c.inputs == "data" then
     let candidates := (model.filterMap PlutusCore.Smt.Model.dataBinding).map Prod.snd ++ [.I 0]
     for context in candidates do
-      if let some witness ← replayContext (Queries.contextArgs context) then
-        return witness
+      if let some witness ← replayContext context then return witness
   else if c.inputs == "data3" then
     let bindings := model.filterMap PlutusCore.Smt.Model.dataBinding
     let find := fun name => bindings.lookup name
@@ -813,7 +808,7 @@ def classifyFunction (c : Config) (results : Array Blaster.Smt.Result)
   let details := [("mode", toJson "function"), ("function_check", toJson (if c.bounded then if c.equivalence then "bounded_equivalence" else "bounded_preservation" else "strict")),
     ("check", toJson (if c.bounded then if c.equivalence then "bounded constant-or-none observation equality" else "OLD constant observations preserved by NEW within supplied limits" else "function outcome and returned-value equality")),
     ("input_domain", toJson (inputDomain c)),
-    ("budget", c.budget.map (fun (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]) |>.getD Json.null)] ++ c.languageFields ++ c.stepLimitFields
+    ("budget", c.budgetJson)] ++ c.languageFields ++ c.stepLimitFields
   if oldProgram = newProgram then
     return report equivalent "The decoded UPLC programs are identical; their behavior is identical for every input."
       (details ++ [("queries", Json.mkObj [("program_identity", toJson "valid"),
@@ -903,9 +898,7 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
     | .Valid =>
       verdict := "vacuously_" ++ successVerdict
       explanation := s!"OLD accepts no input in the declared domain {scope}; preservation is vacuous."
-      let variant : PlutusCore.Default.BuiltinSemanticsVariant := if c.isV3 0 then
-        .defaultFunSemanticsVariantE else .defaultFunSemanticsVariantD
-      let costs := PlutusCore.UPLC.CekMachine.semVarToCosts variant
+      let costs := PlutusCore.UPLC.CekMachine.semVarToCosts (Acceptance.semanticsVariant (c.isV3 0))
       let startup := costs.startupCost
       let budget : PlutusCore.UPLC.ExBudget.ExBudget := ⟨⟨cpu⟩, ⟨memory⟩⟩
       let belowStartup := c.budget.isSome && !budget.canAfford startup
@@ -944,7 +937,7 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
     ("mode", toJson "validator"),
     ("purpose", toJson c.purpose),
     ("check", toJson (if c.equivalence then "acceptance preservation in both directions" else "old acceptance implies new acceptance")),
-    ("budget", c.budget.map (fun (cpu, memory) => Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]) |>.getD Json.null)] ++
+    ("budget", c.budgetJson)] ++
     c.languageFields ++ c.stepLimitFields ++
     [("context_limits", Json.mkObj [
       ("inputs_min", toJson (0 : Nat)), ("inputs_max", toJson c.maxInputs),
@@ -969,11 +962,21 @@ def classify (c : Config) (results : Array Blaster.Smt.Result)
     ("queries", Json.mkObj (names.toList.zip (results.toList.map (toJson ∘ status)))),
     ("verification", toJson "Blaster SMT result; no reconstructed Lean proof term")] ++ provenance ++ counterexample)
 
+private partial def closedTerm (depth : Nat) : PlutusCore.UPLC.Term.Term → Bool
+  | .Var index => index < depth
+  | .Lam body => closedTerm (depth + 1) body
+  | .Delay body | .Force body => closedTerm depth body
+  | .Apply fn arg => closedTerm depth fn && closedTerm depth arg
+  | .Constr _ fields => fields.all (closedTerm depth)
+  | .Case scrutinee branches => closedTerm depth scrutinee && branches.all (closedTerm depth)
+  | .Const _ | .Builtin _ | .Error => true
+
 /-- The bundled D/E cost models target Van Rossem (protocol version 11).
-    Both V2 and V3 support UPLC 1.0.0 and 1.1.0 in that era. -/
-private def validateProgramVersion (side language : String) :
+    Both V2 and V3 support closed UPLC 1.0.0 and 1.1.0 programs in that era. -/
+private def validateValidatorProgram (side language : String) :
     PlutusCore.UPLC.Term.Program → Except String Unit
-  | .Program (.Version 1 0 0) _ | .Program (.Version 1 1 0) _ => .ok ()
+  | .Program (.Version 1 0 0) body | .Program (.Version 1 1 0) body => do
+    unless closedTerm 0 body do throw s!"{side} contains a free variable in its UPLC term."
   | .Program (.Version major minor patch) _ =>
     .error s!"{side} uses UPLC {major}.{minor}.{patch}, which is unsupported for {language} at protocol version 11. Expected UPLC 1.0.0 or 1.1.0."
 
@@ -1093,9 +1096,9 @@ def check (c : Config) (oldProgram newProgram : PlutusCore.UPLC.Term.Program)
     (observer : Solver.Observer := {})
     (inspectQueries : Environment → Array (Option Blaster.Smt.Result) → IO Unit := fun _ _ => pure ()) : IO Json := do
   IO.ofExcept c.validate
-  if c.versionedArguments then
-    IO.ofExcept (validateProgramVersion "OLD" (c.languageFor 0) oldProgram)
-    IO.ofExcept (validateProgramVersion "NEW" (c.languageFor 1) newProgram)
+  if checksLedger c then
+    IO.ofExcept (validateValidatorProgram "OLD" (c.languageFor 0) oldProgram)
+    IO.ofExcept (validateValidatorProgram "NEW" (c.languageFor 1) newProgram)
   let progress := observer.message
   observer.reportPhase "preprocessing"
   if c.mode == "function" && decide (oldProgram = newProgram) then

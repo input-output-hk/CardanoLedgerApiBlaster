@@ -56,22 +56,20 @@ def spendingContext (txInfo redeemer reference datum : Data) : Data :=
 def spendingRedeemerEntry (reference redeemer : Data) : Data × Data :=
   (.Constr 1 [reference], redeemer)
 
-def mintingContext (txInfo redeemer : Data) (currencySymbol : ByteString) : Data :=
-  let purpose := Data.Constr 0 [.B currencySymbol]
+private def singleRedeemerContext (txInfo redeemer purpose : Data) : Data :=
   let tx := match txInfo with
     | .Constr tag fields => .Constr tag (fields.set 9 (.Map [(purpose, redeemer)]))
     | other => other
   .Constr 0 [tx, redeemer, purpose]
+
+def mintingContext (txInfo redeemer : Data) (currencySymbol : ByteString) : Data :=
+  singleRedeemerContext txInfo redeemer (.Constr 0 [.B currencySymbol])
 
 def mintValue (currencySymbol token : ByteString) (quantity : Int) : Data :=
   .Map [(.B currencySymbol, .Map [(.B token, .I quantity)])]
 
 def withdrawalContext (txInfo redeemer credential : Data) : Data :=
-  let purpose := Data.Constr 2 [credential]
-  let tx := match txInfo with
-    | .Constr tag fields => .Constr tag (fields.set 9 (.Map [(purpose, redeemer)]))
-    | other => other
-  .Constr 0 [tx, redeemer, purpose]
+  singleRedeemerContext txInfo redeemer (.Constr 2 [credential])
 
 /-- Add entries before the current spending entry in an encoded context. -/
 def prependEarlierRedeemers (raw : Data) (earlier : List (Data × Data)) : Data :=
@@ -201,16 +199,20 @@ private def v2Redeemer : Data × Data → Option (Data × Data)
     return (.Constr 1 [← v2Reference reference], value)
   | _ => none
 
+private def encodeV2TxInfo (inputs outputs signers : List Data) (range : Data) (u : RawUnusedTxInfo)
+    (fee : Int) (mint : List (Data × Data)) (txId : ByteString) (redeemers : List (Data × Data)) : Data :=
+  .Constr 0 [
+    .List inputs, u.referenceInputs, .List outputs, lovelace fee,
+    .Map ((.B "", .Map [(.B "", .I 0)]) :: mint), u.certificates,
+    u.withdrawals, range, .List signers, .Map redeemers, u.datums, .Constr 0 [.B txId]]
+
 private def v2TxInfo (inputs outputs signers : List Data) (range : Data) (u : RawUnusedTxInfo)
     (redeemers : List (Data × Data)) : Option Data := do
   let .I fee := u.fee | none
   let .Map mint := u.mint | none
   let .B txId := u.txId | none
   let inputs ← inputs.mapM v2Input
-  return .Constr 0 [
-    .List inputs, u.referenceInputs, .List outputs, lovelace fee,
-    .Map ((.B "", .Map [(.B "", .I 0)]) :: mint), u.certificates,
-    u.withdrawals, range, .List signers, .Map redeemers, u.datums, .Constr 0 [.B txId]]
+  return encodeV2TxInfo inputs outputs signers range u fee mint txId redeemers
 
 /-- Encode the same structured spend for V2. Outputs, signers, validity range,
     datum witnesses and payloads retain their common encodings. -/
@@ -228,11 +230,8 @@ def SpendingFrame.v2Arguments (frame : SpendingFrame) : Option (List Term) := do
   let reference ← v2Reference frame.reference
   let earlier ← frame.earlierRedeemers.mapM v2Redeemer
   let purpose := Data.Constr 1 [reference]
-  let tx := Data.Constr 0 [
-    .List inputs, u.referenceInputs, .List frame.outputs, lovelace fee,
-    .Map ((.B "", .Map [(.B "", .I 0)]) :: mint), u.certificates,
-    u.withdrawals, frame.validRange, .List frame.signers,
-    .Map (earlier ++ [(purpose, frame.redeemer)]), u.datums, .Constr 0 [.B txId]]
+  let tx := encodeV2TxInfo inputs frame.outputs frame.signers frame.validRange u fee mint txId
+    (earlier ++ [(purpose, frame.redeemer)])
   return [.Const (.Data frame.datum), .Const (.Data frame.redeemer),
     .Const (.Data (.Constr 0 [tx, purpose]))]
 

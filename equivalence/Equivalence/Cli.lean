@@ -406,42 +406,36 @@ private def emitSource (env : Environment) (c : Config) (header : Name → Strin
       | some .Valid => " (solve-result: 0)"
       | some (.Falsified _) => " (solve-result: 1)"
       | _ => ""
-    let action : MetaM Format := do
+    let action : MetaM (String × Option String × Option String) := do
       let scriptType := mkConst ``PlutusCore.UPLC.PlutusScript.PlutusScript
-      Meta.withLocalDeclD (namespaceName ++ `old) scriptType fun old =>
+      let rendered ← Meta.withLocalDeclD (namespaceName ++ `old) scriptType fun old =>
         Meta.withLocalDeclD (namespaceName ++ `new) scriptType fun new => do
           let field := mkConst ``PlutusCore.UPLC.PlutusScript.PlutusScript.script
           let programs := #[mkApp field old, mkApp field new]
           let expression ← if c.mode == "validator" then queryPredicate c query programs
             else queryProposition c query programs
           PrettyPrinter.ppExpr expression
-    let (rendered, _) ← action.run' |>.toIO
+      let renderData := fun value => Format.pretty <$> PrettyPrinter.ppExpr (toExpr value)
+      return (rendered.pretty, ← c.datum.mapM renderData, ← c.redeemer.mapM renderData)
+    let ((rendered, datumText, redeemerText), _) ← action.run' |>.toIO
       { fileName := "<uplc_equiv>", fileMap := default, maxRecDepth := 0, maxHeartbeats := 0 } { env }
-    let renderData := fun value => do
-      let action : MetaM Format := PrettyPrinter.ppExpr (toExpr value)
-      let (rendered, _) ← action.run' |>.toIO
-        { fileName := "<uplc_equiv>", fileMap := default } { env }
-      pure rendered.pretty
-    let datumText ← c.datum.mapM renderData
-    let redeemerText ← c.redeemer.mapM renderData
     let counts := s!"{c.maxInputs} {c.maxOutputs} {c.maxSigners}"
     let counts := if c.maxEarlierSpendingRedeemers == 0 then counts
       else counts ++ s!" earlier_redeemers {c.maxEarlierSpendingRedeemers}"
+    let fixedRedeemer := (redeemerText.map fun value => s!" fixed_redeemer ({value})").getD ""
     let proposition := if !c.toConfig.spending then
-        let redeemer := (redeemerText.map fun value => s!" fixed_redeemer ({value})").getD ""
         let syntaxName := if c.toConfig.minting then "minting_context%" else "withdrawal_context%"
-        s!"{syntaxName} {counts}{redeemer} ({rendered.pretty})"
+        s!"{syntaxName} {counts}{fixedRedeemer} ({rendered})"
       else if c.mode == "validator" && c.toConfig.usesV2 then
         let datum := (datumText.map fun value => s!" fixed_datum ({value})").getD ""
-        let redeemer := (redeemerText.map fun value => s!" fixed_redeemer ({value})").getD ""
-        s!"shared_context% {counts}{datum}{redeemer} ({rendered.pretty})"
+        s!"shared_context% {counts}{datum}{fixedRedeemer} ({rendered})"
       else match datumText, redeemerText with
       | some datum, some redeemer =>
-        s!"valid_context_fixed% {counts} ({datum}) ({redeemer}) ({rendered.pretty})"
-      | some datum, none => s!"valid_context_datum% {counts} ({datum}) ({rendered.pretty})"
-      | none, some redeemer => s!"valid_context_redeemer% {counts} ({redeemer}) ({rendered.pretty})"
+        s!"valid_context_fixed% {counts} ({datum}) ({redeemer}) ({rendered})"
+      | some datum, none => s!"valid_context_datum% {counts} ({datum}) ({rendered})"
+      | none, some redeemer => s!"valid_context_redeemer% {counts} ({redeemer}) ({rendered})"
       | none, none => if c.mode == "validator" then
-          s!"valid_context% {counts} ({rendered.pretty})" else rendered.pretty
+          s!"valid_context% {counts} ({rendered})" else rendered
     let seed := if c.solverJobs > 1 && !exploratory then
       ((diagnostics.getObjVal? query.name).toOption.map fun entry =>
         (entry.getObjValAs? Nat "winner_seed").toOption).getD c.solverSeed
@@ -469,8 +463,7 @@ private def assuranceSettings (c : Config) : Json :=
   Json.mkObj (c.toConfig.stepLimitFields ++ c.toConfig.languageFields ++ [
     ("mode", toJson c.mode), ("inputs", toJson c.inputs),
     ("equivalence", toJson c.equivalence),
-    ("budget", c.budget.map (fun (cpu, memory) =>
-      Json.mkObj [("cpu", toJson cpu), ("memory", toJson memory)]) |>.getD Json.null),
+    ("budget", c.toConfig.budgetJson),
     ("max_inputs", toJson c.maxInputs), ("max_outputs", toJson c.maxOutputs),
     ("max_signers", toJson c.maxSigners),
     ("max_earlier_spending_redeemers", toJson c.maxEarlierSpendingRedeemers), ("timeout", toJson c.timeout),
@@ -591,8 +584,8 @@ def supervise (args : List String) (c : Config) : IO (Except UInt32 Json) := do
     stdout := .piped
     stderr := .piped }
   let phase ← IO.mkRef ({} : Solver.Phase)
-  let output ← IO.asTask child.stdout.readToEnd
-  let errors ← IO.asTask (forwardDiagnostics child.stderr phase started)
+  let output ← IO.asTask child.stdout.readToEnd (prio := .dedicated)
+  let errors ← IO.asTask (forwardDiagnostics child.stderr phase started) (prio := .dedicated)
   let ended ← waitUntil child (started + c.wallTimeout * 1000)
   if let .interrupted signal := ended then return .error (128 + signal)
   let stdout ← IO.ofExcept output.get

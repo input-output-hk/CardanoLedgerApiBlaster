@@ -8,8 +8,8 @@ package «CardanoLedgerApi» where
   -- Execution costs, the symbolic log2 workaround and shared SMT model decoding.
   -- Blaster includes constructor-value caching and early list lookups.
   -- Blaster requires Z3 with the recfun-finder simplifier.
-  require PlutusCore from git "https://github.com/input-output-hk/PlutusCoreBlaster" @ "6aa4ad745990a504ec28d9da87ff62ba7c9f7f90"
-  require Blaster from git "https://github.com/input-output-hk/Lean-blaster" @ "12e552a116cd245a0939edd4bc88065af574b435"
+  require PlutusCore from git "https://github.com/input-output-hk/PlutusCoreBlaster" @ "eee39e4f5eb927dd00b6c17096a0bf13bfd60017"
+  require Blaster from git "https://github.com/input-output-hk/Lean-blaster" @ "7200220514ac2202a970bd77a3f9bd83d0101fdf"
 
 @[default_target]
 lean_lib «CardanoLedgerApi» where
